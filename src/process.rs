@@ -169,6 +169,15 @@ pub fn process(
                 });
             }
             RawHitObject::Slider { pos, path, repeat_count } => {
+                // `LegacyDecoder.ParseStreamInto` catches per-line parse
+                // failures and drops the line. A slider's declared length is
+                // parsed with `Parsing.ParseDouble(..., MAX_COORDINATE_VALUE
+                // = 131072)`, which throws above that bound, so lazer never
+                // creates such an object at all.
+                if path.expected_distance.is_some_and(|distance| distance > 131_072.0) {
+                    continue;
+                }
+
                 // HR: reflect head Y (`Position = (X, BASE_SIZE.Y - Y)`) and
                 // negate slider control-point Ys (`reflectControlPoint`),
                 // rebuilding the path — `modifySlider` in lazer.
@@ -190,6 +199,14 @@ pub fn process(
                 };
 
                 let timing_point = beatmap.timing_point_at(obj.start_time);
+                // `TimingControlPoint.BeatLengthBindable` clamps beat length
+                // to [6, 60000] ms; out-of-range values otherwise produce a
+                // wildly wrong velocity (and `minDistanceFromEnd`).
+                let beat_length = if timing_point.beat_length.is_nan() {
+                    timing_point.beat_length
+                } else {
+                    timing_point.beat_length.clamp(6.0, 60_000.0)
+                };
 
                 // GetPrecisionAdjustedBeatLength (osu branch).
                 let slider_velocity_as_beat_length = -100.0 / obj.slider_velocity_multiplier;
@@ -199,17 +216,24 @@ pub fn process(
                 } else {
                     1.0
                 };
-                let adjusted_beat_length = timing_point.beat_length * bpm_multiplier;
+                let adjusted_beat_length = beat_length * bpm_multiplier;
 
                 // BASE_SCORING_DISTANCE and SliderMultiplier are floats in C#:
                 // the product rounds to f32 before the double division.
                 let velocity = (BASE_SCORING_DISTANCE as f32 * difficulty.slider_multiplier) as f64 / adjusted_beat_length;
                 // Intentionally not BASE_SCORING_DISTANCE * SliderMultiplier (stable float compat).
-                let scoring_distance = velocity * timing_point.beat_length;
+                let scoring_distance = velocity * beat_length;
 
                 let generate_ticks = beatmap.difficulty_point_at(obj.start_time).generate_ticks;
+                // `OsuBeatmapConverter` multiplies tick distance by 1/SV for
+                // beatmaps older than format v8 (legacy slider tick spacing).
+                let tick_distance_multiplier = if beatmap.version < 8 {
+                    1.0 / obj.slider_velocity_multiplier
+                } else {
+                    1.0
+                };
                 let tick_distance = if generate_ticks {
-                    scoring_distance / difficulty.slider_tick_rate as f64
+                    scoring_distance / difficulty.slider_tick_rate as f64 * tick_distance_multiplier
                 } else {
                     f64::INFINITY
                 };
