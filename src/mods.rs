@@ -41,6 +41,13 @@ pub struct Mods {
     /// Stable replays get `ModClassic` appended (classic note lock + classic
     /// slider behaviour with default settings).
     pub classic: bool,
+    /// `OsuModClassic.ClassicNoteLock` (default true).
+    pub classic_note_lock: bool,
+    /// `OsuModClassic.NoSliderHeadAccuracy` (default true) -> slider head is
+    /// judged as a large tick instead of a circle.
+    pub classic_slider_behaviour: bool,
+    /// `OsuModClassic.ClassicHealth` (default true).
+    pub classic_health: bool,
 }
 
 impl Mods {
@@ -89,7 +96,17 @@ impl Mods {
             touch_device: mods & legacy_bits::TOUCH_DEVICE != 0,
             rate,
             classic: is_legacy_score,
+            classic_note_lock: is_legacy_score,
+            classic_slider_behaviour: is_legacy_score,
+            classic_health: is_legacy_score,
         })
+    }
+
+    /// Apply `OsuModClassic`'s JSON settings (lazer replay score-info).
+    pub fn apply_classic_settings(&mut self, note_lock: bool, no_slider_head_accuracy: bool, classic_health: bool) {
+        self.classic_note_lock = note_lock;
+        self.classic_slider_behaviour = no_slider_head_accuracy;
+        self.classic_health = classic_health;
     }
 
     /// `OsuScoreMultiplierCalculatorV2` for the mods this tool supports.
@@ -106,10 +123,10 @@ impl Mods {
             multiplier *= 1.09;
         }
         if self.double_time || self.nightcore {
-            multiplier *= double_time_multiplier(1.5);
+            multiplier *= double_time_multiplier(self.rate);
         }
         if self.half_time {
-            multiplier *= half_time_multiplier(0.75);
+            multiplier *= half_time_multiplier(self.rate);
         }
         if self.hidden {
             multiplier *= 1.04;
@@ -118,8 +135,8 @@ impl Mods {
             multiplier *= 1.2;
         }
         if self.classic {
-            // ClassicNoteLock defaults to true.
-            multiplier *= 0.985;
+            // `Single<OsuModClassic>`: 0.985 with note lock, 0.96 without.
+            multiplier *= if self.classic_note_lock { 0.985 } else { 0.96 };
         }
 
         multiplier
