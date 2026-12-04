@@ -124,6 +124,10 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     /// int32 length prefix + bytes.
     fn byte_array(&mut self) -> Result<Vec<u8>, String> {
         let len = self.i32()?;
@@ -170,14 +174,23 @@ pub fn decode(data: &[u8], beatmap_version: i32) -> Result<Replay, String> {
 
     let compressed = r.byte_array()?;
 
+    // Some locally-exported or synthetic stable .osr files omit the trailing
+    // online_id field at EOF; tolerate EOF instead of failing the decode.
     if version >= 20140721 {
-        let _online_id = r.u64()?;
+        if r.remaining() >= 8 {
+            let _online_id = r.u64()?;
+        }
     } else if version >= 20121008 {
-        let _online_id = r.u32()?;
+        if r.remaining() >= 4 {
+            let _online_id = r.u32()?;
+        }
     }
 
-    // Lazer replays embed an extra compressed score-info block; not needed.
-    let _ = r.byte_array();
+    // Lazer replays (`version >= 30000001`) embed an extra compressed
+    // score-info block; stable replays end here.
+    if version >= 30_000_001 && r.remaining() >= 4 {
+        let _ = r.byte_array();
+    }
 
     let header = ReplayHeader {
         game_mode,
@@ -200,10 +213,13 @@ pub fn decode(data: &[u8], beatmap_version: i32) -> Result<Replay, String> {
         return Err(format!("only osu!standard replays are supported (mode {})", game_mode));
     }
 
-    let frames_blob = lzma_decode(&compressed)?;
-    let frames_str = String::from_utf8_lossy(&frames_blob);
-
-    let (frames, random_seed) = parse_frames(&frames_str, beatmap_version)?;
+    let (frames, random_seed) = if compressed.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let frames_blob = lzma_decode(&compressed)?;
+        let frames_str = String::from_utf8_lossy(&frames_blob);
+        parse_frames(&frames_str, beatmap_version)?
+    };
 
     Ok(Replay { header, frames, random_seed })
 }
@@ -229,7 +245,7 @@ fn parse_frames(blob: &str, beatmap_version: i32) -> Result<(Vec<ReplayFrame>, O
             continue;
         }
         let split: Vec<&str> = part.split('|').collect();
-        if split.len() != 4 {
+        if split.len() < 4 {
             continue;
         }
 
@@ -244,7 +260,16 @@ fn parse_frames(blob: &str, beatmap_version: i32) -> Result<(Vec<ReplayFrame>, O
 
         let x: f32 = split[1].trim().parse::<f32>().map_err(|_| "bad frame x")?;
         let y: f32 = split[2].trim().parse::<f32>().map_err(|_| "bad frame y")?;
-        let buttons: u32 = split[3].trim().parse::<u32>().map_err(|_| "bad frame buttons")?;
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        // C# `LegacyScoreDecoder` uses `Parsing.ParseInt(split[3])` (signed i32).
+        let buttons: u32 = split[3]
+            .trim()
+            .parse::<i32>()
+            .map(|v| v as u32)
+            .or_else(|_| split[3].trim().parse::<u32>())
+            .map_err(|_| "bad frame buttons")?;
 
         // ReplayButtonState: Left1=1, Right1=2, Left2=4, Right2=8, Smoke=16.
         let left = buttons & 0b0101 != 0;
@@ -254,28 +279,27 @@ fn parse_frames(blob: &str, beatmap_version: i32) -> Result<(Vec<ReplayFrame>, O
         frames.push(ReplayFrame { time: last_time, position: (x, y), left, right, smoke });
     }
 
-    // Stable replay quirks (LegacyScoreDecoder.readLegacyReplay).
-    if frames.len() > 2 {
-        if frames[1].time < frames[0].time {
-            let mut f0 = frames[0].clone();
-            f0.time = 0.0;
-            frames[0] = f0;
-        }
-
-        if frames[0].time > frames[2].time {
-            let t = frames[2].time;
-            frames[0].time = t;
-            frames[1].time = t;
-        }
+    // Stable replay quirks (`LegacyScoreDecoder.readLegacyReplay` lines 344-361).
+    if frames.len() >= 2 && frames[1].time < frames[0].time {
+        frames[1].time = frames[0].time;
+        frames[0].time = 0.0;
     }
 
-    // Remove leading fake frames at (256, -500).
-    while let Some(first) = frames.first() {
-        if first.position == (256.0, -500.0) && frames.len() > 1 && frames[1].position != (256.0, -500.0) {
-            frames.remove(0);
-        } else {
-            break;
-        }
+    if frames.len() >= 3 && frames[0].time > frames[2].time {
+        let t = frames[2].time;
+        frames[0].time = t;
+        frames[1].time = t;
+    }
+
+    // At the start of a stable replay, stable emits two placeholder frames at
+    // (256, -500) (at time 0 and SkipBoundary - 1). Remove index 1 first then
+    // index 0 so BOTH are removed before the backwards-time filter runs.
+    if frames.len() >= 2 && frames[1].position == (256.0, -500.0) {
+        frames.remove(1);
+    }
+
+    if !frames.is_empty() && frames[0].position == (256.0, -500.0) {
+        frames.remove(0);
     }
 
     // Drop backwards-time frames.
@@ -290,6 +314,49 @@ fn parse_frames(blob: &str, beatmap_version: i32) -> Result<(Vec<ReplayFrame>, O
     }
 
     Ok((cleaned, random_seed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_frames;
+
+    #[test]
+    fn removes_both_stable_skip_placeholder_frames() {
+        // Real stable skipped-intro replay pattern:
+        // frame 0 at t=0 (256,-500), frame 1 at t=143609 (256,-500),
+        // frame 2 at t=143530 (312,103.3), frame 3 at t=143535 (310.3,105.7).
+        let blob = "0|256|-500|0,143609|256|-500|0,-79|312|103.3|5,5|310.3|105.7|5,-12345|0|0|1821787,";
+        let (frames, seed) = parse_frames(blob, 14).unwrap();
+        assert_eq!(seed, Some(1821787));
+        assert_eq!(frames.len(), 2, "both (256,-500) frames must be stripped and real frames kept");
+        assert_eq!(frames[0].time, 143530.0);
+        assert_eq!(frames[0].position, (312.0, 103.3));
+        assert!(frames[0].left);
+        assert_eq!(frames[1].time, 143535.0);
+    }
+
+    #[test]
+    fn removes_both_stable_negative_intro_placeholder_frames() {
+        // Real stable normal-start replay pattern:
+        // frame 0 at t=0, frame 1 at t=-1, frame 2 at t=-1528, frame 3 at t=-1511.
+        let blob = "0|256|-500|0,-1|256|-500|0,-1527|48.5|-7.1|0,17|66.5|-7.5|0,-12345|0|0|42,";
+        let (frames, seed) = parse_frames(blob, 14).unwrap();
+        assert_eq!(seed, Some(42));
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].time, -1528.0);
+        assert_eq!(frames[0].position, (48.5, -7.1));
+        assert_eq!(frames[1].time, -1511.0);
+    }
+
+    #[test]
+    fn swaps_frame1_and_frame0_when_frame1_earlier() {
+        let blob = "100|10|20|0,-50|30|40|1,20|50|60|0,";
+        let (frames, _) = parse_frames(blob, 14).unwrap();
+        // raw times: [100, 50, 70] -> swap [0, 100, 70] -> frame2 (70) < frame1 (100) dropped -> [0, 100]
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].time, 0.0);
+        assert_eq!(frames[1].time, 100.0);
+    }
 }
 
 fn parse_frame_time(s: &str) -> Result<f64, String> {
