@@ -121,17 +121,27 @@ fn read_custom_sample_banks(s: &str, info: &mut SampleBankInfo, banks_only: bool
     }
 }
 
-/// Parse the sample-side data out of a `.osu` file's raw text. Deliberately
-/// its own pass (not folded into [`crate::beatmap::decode`]'s section loop):
-/// timing points here keep their raw file time (no pre-v5 +24ms offset) and
-/// every `[TimingPoints]` line yields a point, matching lazer's separate
-/// `LegacySampleControlPoint` grouping.
+/// Parse the sample-side data out of a `.osu` file's raw text. Applies the
+/// same pre-v5 `+24ms` offset as [`crate::beatmap::decode`] so `points` and
+/// `objects` align with decoded hit object times, sorts `[TimingPoints]` by
+/// time with same-time inherited points overriding uninherited ones (matching
+/// `LegacyBeatmapDecoder.cs`), and maps explicit `sampleSet = 0` to `Normal`.
 pub fn parse(content: &str) -> SampleData {
     let mut default_bank = SampleBank::Normal;
     let mut default_volume = 100i32;
-    let mut points: Vec<SamplePoint> = Vec::new();
+    let mut raw_points: Vec<(SamplePoint, bool)> = Vec::new();
     let mut objects: Vec<SampleObject> = Vec::new();
     let mut section = "";
+
+    let format_version: i32 = content
+        .lines()
+        .find_map(|l| {
+            let l = l.trim().trim_start_matches('\u{feff}');
+            l.strip_prefix("osu file format v")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+        })
+        .unwrap_or(14);
+    let offset = if format_version < 5 { crate::beatmap::EARLY_VERSION_TIMING_OFFSET } else { 0.0 };
 
     for line in content.lines() {
         let line = line.trim();
@@ -166,42 +176,40 @@ pub fn parse(content: &str) -> SampleData {
                 let split: Vec<&str> = line.split(',').collect();
                 let time = split.first().and_then(|s| s.trim().parse::<f64>().ok());
                 let Some(time) = time else { continue };
-                // Fields 4-6: sampleSet, sampleSetIndex, volume. Missing
-                // fields fall back to the [General] defaults.
-                let bank = split
-                    .get(3)
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .and_then(SampleBank::from_legacy)
-                    .unwrap_or(default_bank);
+                let time = time + offset;
+                let beat_len = split.get(1).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+                // `LegacyBeatmapDecoder.cs`: uninherited field (index 6) wins when
+                // present; when omitted (old format), negative beatLength = inherited.
+                let inherited = match split.get(6).and_then(|s| s.trim().parse::<i64>().ok()) {
+                    Some(u) => u == 0,
+                    None => beat_len < 0.0,
+                };
+                // Field 4 (`sampleSet`): omitted falls back to `[General] SampleSet`;
+                // explicit `0` (`LegacySampleBank.None`) resolves to `Normal`
+                // (`LegacyBeatmapDecoder.cs:501-528`).
+                let bank = match split.get(3).and_then(|s| s.trim().parse::<i64>().ok()) {
+                    Some(v) => SampleBank::from_legacy(v).unwrap_or(SampleBank::Normal),
+                    None => default_bank,
+                };
                 let volume = split
                     .get(5)
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(default_volume as i64)
                     .clamp(0, 100) as i32;
-                // Field 5 (`sampleIndex`): the point's custom sample bank
-                // index — ≥1 opts objects under this point into the
-                // beatmap's own sample files, ≥2 adds the numeric suffix
-                // (`normal-hitnormal2`). [General] has no equivalent
-                // default; absent means 0.
                 let custom_index = split
                     .get(4)
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(0)
                     .clamp(0, i32::MAX as i64) as i32;
                 let point = SamplePoint { time, bank, custom_index, volume };
-                // Same-time lines: the last one wins (control point groups
-                // replace, non-redundant later additions override).
-                if points.last().map(|p| p.time == time).unwrap_or(false) {
-                    points.pop();
-                }
-                points.push(point);
+                raw_points.push((point, inherited));
             }
             "HitObjects" => {
                 let split: Vec<&str> = line.split(',').collect();
                 if split.len() < 5 {
                     continue;
                 }
-                let start_time = split[2].trim().parse::<f64>().unwrap_or(0.0);
+                let start_time = split[2].trim().parse::<f64>().unwrap_or(0.0) + offset;
                 let obj_type = split[3].trim().parse::<i64>().unwrap_or(0);
                 let sound_type = split[4].trim().parse::<i64>().unwrap_or(0).max(0) as u8;
                 let mut bank = SampleBankInfo::default();
@@ -259,7 +267,11 @@ pub fn parse(content: &str) -> SampleData {
                     });
                 } else if obj_type & 8 != 0 {
                     // Spinner: x,y,time,type,hitSound,endTime,hitSample
-                    let end_time = split.get(5).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(start_time);
+                    let end_time = split
+                        .get(5)
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .map(|t| t + offset)
+                        .unwrap_or(start_time);
                     if let Some(s) = split.get(6) {
                         read_custom_sample_banks(s, &mut bank, false);
                     }
@@ -278,8 +290,57 @@ pub fn parse(content: &str) -> SampleData {
         }
     }
 
+    // Sort timing points by (time, inherited) so `points` is monotonic for
+    // binary search and same-time inherited lines always override uninherited
+    // lines regardless of file order (preserving file order within same kind).
+    raw_points.sort_by(|a, b| a.0.time.total_cmp(&b.0.time).then(a.1.cmp(&b.1)));
+    let mut points: Vec<SamplePoint> = Vec::with_capacity(raw_points.len());
+    for (pt, _) in raw_points {
+        if points.last().is_some_and(|p| p.time == pt.time) {
+            points.pop();
+        }
+        points.push(pt);
+    }
+
     // Match the decoder's ordering so indices line up with the processed
     // objects: stable sort by start time.
-    objects.sort_by(|a, b| a.start_time.partial_cmp(&b.start_time).unwrap());
+    objects.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
     SampleData { points, objects }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_points_sorted_inherited_wins_and_explicit_zero_is_normal() {
+        let map = "osu file format v14\n\
+                   [General]\nSampleSet: Soft\n\
+                   [TimingPoints]\n\
+                   2000,500,4,0,0,70,1,0\n\
+                   1000,-100,4,3,0,80,0,0\n\
+                   1000,500,4,2,0,50,1,0\n";
+        let d = parse(map);
+        assert_eq!(d.points.len(), 2);
+        // Sorted by time; at t=1000 inherited (Drum, 80) beats uninherited (Soft, 50)
+        // even though uninherited appeared later in the file.
+        assert_eq!(d.points[0].time, 1000.0);
+        assert_eq!(d.points[0].bank, SampleBank::Drum);
+        assert_eq!(d.points[0].volume, 80);
+        // Explicit sampleSet = 0 resolves to Normal (not [General] SampleSet: Soft).
+        assert_eq!(d.points[1].time, 2000.0);
+        assert_eq!(d.points[1].bank, SampleBank::Normal);
+    }
+
+    #[test]
+    fn pre_v5_applies_24ms_offset() {
+        let map = "osu file format v4\n\
+                   [TimingPoints]\n100,500,4,2,0,60,1,0\n\
+                   [HitObjects]\n256,192,1000,1,0\n256,192,2000,8,0,3000\n";
+        let d = parse(map);
+        assert_eq!(d.points[0].time, 124.0);
+        assert_eq!(d.objects[0].start_time, 1024.0);
+        assert_eq!(d.objects[1].start_time, 2024.0);
+        assert_eq!(d.objects[1].end_time, 3024.0);
+    }
 }
