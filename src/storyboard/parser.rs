@@ -99,6 +99,17 @@ enum Section {
 }
 
 pub fn parse(input: &str) -> Result<Storyboard, ParseError> {
+    let mut variables = Vec::new();
+    parse_with_variables(input, &mut variables)
+}
+
+/// 解析 `.osb` / `.osu` 文本，同时读写共享的 `[Variables]` 变量表，
+/// 以便 `.osu` 中定义的变量在同一谱组的 `.osb` 中继续生效（与 lazer
+/// `LegacyStoryboardDecoder` 跨流复用 `variables` 字典一致）。
+pub fn parse_with_variables(
+    input: &str,
+    variables: &mut Vec<(String, String)>,
+) -> Result<Storyboard, ParseError> {
     let mut sb = Storyboard::default();
     let mut cur = Cursor::new();
     let mut section = Section::Events;
@@ -106,7 +117,6 @@ pub fn parse(input: &str) -> Result<Storyboard, ParseError> {
     // 无文件头时与 `LegacyStoryboardDecoder()` 一样用 LATEST_VERSION(14)，
     // 不套用 v6 以前的动画帧间隔公式。
     let mut version: i32 = 14;
-    let mut variables: Vec<(String, String)> = Vec::new();
 
     // .osu/.osb 常带 UTF-8 BOM 与 "osu file format vNN" 头行
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -154,10 +164,15 @@ pub fn parse(input: &str) -> Result<Storyboard, ParseError> {
             continue;
         }
         if section == Section::Variables {
+            let line = strip_inline_comment(line);
             // SplitKeyVal(line, '=', trim: false)：不裁掉键值两端空白。
             if let Some((key, value)) = line.split_once('=') {
                 if !key.is_empty() {
-                    variables.push((key.to_string(), value.to_string()));
+                    if let Some((_, existing)) = variables.iter_mut().find(|(k, _)| k == key) {
+                        *existing = value.to_string();
+                    } else {
+                        variables.push((key.to_string(), value.to_string()));
+                    }
                 }
             }
             continue;
@@ -172,6 +187,8 @@ pub fn parse(input: &str) -> Result<Storyboard, ParseError> {
             continue;
         }
 
+        // LegacyDecoder.StripComments：先剥离行尾未加引号的 // 注释再做变量替换
+        let line = strip_inline_comment(line);
         // decodeVariables：每个变量替换一次（替换结果里的 $ 不再展开）。
         let expanded;
         let line_ref: &str = if line.contains('$') {
@@ -273,7 +290,7 @@ pub fn parse(input: &str) -> Result<Storyboard, ParseError> {
                             .unwrap_or(1.0)
                             .max(0.0) as u32;
                         cur.group = Some(Group::Loop(CommandLoop {
-                            start_time: start.max(0.0),
+                            start_time: start,
                             total_iterations: count.max(1),
                             commands: Vec::new(),
                         }));
@@ -315,6 +332,7 @@ pub fn parse(input: &str) -> Result<Storyboard, ParseError> {
                 }
                 "1" => {
                     // 旧版视频: 1,offset,"video.mp4"
+                    cur.flush_into(&mut sb);
                     if f.len() >= 3 {
                         sb.videos.push(Video { start_time: parse_f32(&f[1]).unwrap_or(0.0), path: f[2].clone() });
                     }
@@ -335,6 +353,27 @@ pub fn parse(input: &str) -> Result<Storyboard, ParseError> {
 
     cur.flush_into(&mut sb);
     Ok(sb)
+}
+
+/// 剥离行内未加双引号的 `//` 注释（保留行末前导缩进，裁掉注释前尾随空白）。
+fn strip_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quoted = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => quoted = !quoted,
+            b'/' if !quoted && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                if i > 0 {
+                    return line[..i].trim_end();
+                }
+                return line;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
 }
 
 /// 行首连续的空格和 `_` 是故事板命令深度，其余才是正文。
@@ -427,8 +466,8 @@ fn parse_command(line: &str, warnings: &mut Vec<String>) -> Option<Command> {
 
     let num = |i: usize| -> Option<f32> { f.get(i).and_then(|s| parse_f32(s)) };
     let easing = num(1).map(|v| Easing::from_id(v as i32)).unwrap_or(Easing::LINEAR);
-    let start = num(2).unwrap_or(0.0).max(0.0);
-    let mut end = num(3).unwrap_or(start).max(0.0);
+    let start = num(2).unwrap_or(0.0);
+    let mut end = num(3).unwrap_or(start);
     // lazer `StoryboardCommand`:endTime < startTime 时钳 endTime = startTime
     //(零时长命令),不是交换。交换会把 end<start 的笔误变成从 0ms 起的长
     // 命令:Kuusou Ressha(1128531) sb\8/9.png 的 `F,0,39852,1,0`(结束
@@ -749,5 +788,65 @@ mod tests {
         let s = sb.elements[0].sprite();
         assert_eq!(s.commands[0].effect, Effect::Parameter(Parameter::AdditiveBlending));
         assert_eq!(s.commands[1].effect, Effect::Parameter(Parameter::FlipHorizontal));
+    }
+
+    #[test]
+    fn preserves_negative_timestamps() {
+        let sb = parse(
+            "Sprite,Centre,\"x.png\",0,0\n \
+             F,0,-500,500,0,1\n \
+             L,-1000,3\n  M,0,0,200,0,0,10,0\n",
+        )
+        .unwrap();
+        let s = sb.elements[0].sprite();
+        assert_eq!(s.commands[0].start_time, -500.0);
+        assert_eq!(s.commands[0].end_time, 500.0);
+        assert_eq!(s.loops[0].start_time, -1000.0);
+    }
+
+    #[test]
+    fn video_layer_tokens_parse() {
+        let sb = parse(
+            "Sprite,Video,Centre,\"a.png\",0,0\n F,0,0,100,1\n\
+             Sprite,5,Centre,\"b.png\",0,0\n F,0,0,100,1\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements[0].sprite().layer, Layer::Video);
+        assert_eq!(sb.elements[1].sprite().layer, Layer::Video);
+    }
+
+    #[test]
+    fn legacy_video_flushes_previous_sprite() {
+        let sb = parse(
+            "Sprite,Background,Centre,\"a.png\",0,0\n F,0,0,100,1\n\
+             1,1000,\"v.mp4\"\n \
+             F,0,2000,3000,0\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements.len(), 1);
+        assert_eq!(sb.videos.len(), 1);
+        assert_eq!(sb.elements[0].sprite().commands.len(), 1, "视频后的命令不得泄漏给前一个精灵");
+    }
+
+    #[test]
+    fn inline_comments_stripped_outside_quotes() {
+        let sb = parse(
+            "[Variables]\n$dir=sb // comment\n\
+             [Events]\n\
+             Sprite,Background,Centre,\"$dir/a.png\",320,240 // sprite comment\n \
+             F,0,0,100,0,1 // fade comment\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements[0].sprite().path, "sb/a.png");
+        assert_eq!(sb.elements[0].sprite().commands.len(), 1);
+        assert_eq!(sb.elements[0].sprite().commands[0].effect, Effect::Fade { from: 0.0, to: 1.0 });
+    }
+
+    #[test]
+    fn variables_shared_across_streams() {
+        let mut vars = Vec::new();
+        let _osu = parse_with_variables("[Variables]\n$x=sb/from_osu.png\n[Events]\n", &mut vars).unwrap();
+        let osb = parse_with_variables("[Events]\nSprite,Background,Centre,\"$x\",320,240\n F,0,0,100,1\n", &mut vars).unwrap();
+        assert_eq!(osb.elements[0].sprite().path, "sb/from_osu.png");
     }
 }

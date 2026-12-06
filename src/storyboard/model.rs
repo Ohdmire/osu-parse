@@ -6,11 +6,12 @@ use crate::storyboard::easing::Easing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Layer {
-    Background = 0,
-    Fail = 1,
-    Pass = 2,
-    Foreground = 3,
-    Overlay = 4,
+    Video = 0,
+    Background = 1,
+    Fail = 2,
+    Pass = 3,
+    Foreground = 4,
+    Overlay = 5,
 }
 
 impl Layer {
@@ -21,12 +22,14 @@ impl Layer {
             "pass" | "2" => Some(Layer::Pass),
             "foreground" | "3" => Some(Layer::Foreground),
             "overlay" | "4" => Some(Layer::Overlay),
+            "video" | "5" => Some(Layer::Video),
             _ => None,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Layer::Video => "Video",
             Layer::Background => "Background",
             Layer::Fail => "Fail",
             Layer::Pass => "Pass",
@@ -69,10 +72,11 @@ impl Origin {
     }
 
     /// 锚点在精灵内的比例位置（0..1），旋转与翻转围绕该点进行。
+    /// lazer `LegacyStoryboardDecoder.parseOrigin` 把 `Custom` 等未知值回退为 `TopLeft`。
     pub fn anchor(self) -> [f32; 2] {
         match self {
-            Origin::TopLeft => [0.0, 0.0],
-            Origin::Centre | Origin::Custom => [0.5, 0.5],
+            Origin::TopLeft | Origin::Custom => [0.0, 0.0],
+            Origin::Centre => [0.5, 0.5],
             Origin::CentreLeft => [0.0, 0.5],
             Origin::CentreRight => [1.0, 0.5],
             Origin::TopCentre => [0.5, 0.0],
@@ -80,6 +84,41 @@ impl Origin {
             Origin::BottomLeft => [0.0, 1.0],
             Origin::BottomCentre => [0.5, 1.0],
             Origin::BottomRight => [1.0, 1.0],
+        }
+    }
+
+    /// 对应 lazer `StoryboardExtensions.AdjustOrigin`：
+    /// `flip_h ^ (vec_scale_x < 0)` 时水平翻转锚点（x0 <-> x2），
+    /// `flip_v ^ (vec_scale_y < 0)` 时垂直翻转锚点（y0 <-> y2）。
+    pub fn adjust(self, vec_scale_x: f32, vec_scale_y: f32, flip_h: bool, flip_v: bool) -> Origin {
+        let (mut x, mut y): (u8, u8) = match self {
+            Origin::TopLeft | Origin::Custom => (0, 0),
+            Origin::TopCentre => (1, 0),
+            Origin::TopRight => (2, 0),
+            Origin::CentreLeft => (0, 1),
+            Origin::Centre => (1, 1),
+            Origin::CentreRight => (2, 1),
+            Origin::BottomLeft => (0, 2),
+            Origin::BottomCentre => (1, 2),
+            Origin::BottomRight => (2, 2),
+        };
+        if flip_h ^ (vec_scale_x < 0.0) {
+            x = 2 - x;
+        }
+        if flip_v ^ (vec_scale_y < 0.0) {
+            y = 2 - y;
+        }
+        match (x, y) {
+            (0, 0) => Origin::TopLeft,
+            (1, 0) => Origin::TopCentre,
+            (2, 0) => Origin::TopRight,
+            (0, 1) => Origin::CentreLeft,
+            (1, 1) => Origin::Centre,
+            (2, 1) => Origin::CentreRight,
+            (0, 2) => Origin::BottomLeft,
+            (1, 2) => Origin::BottomCentre,
+            (2, 2) => Origin::BottomRight,
+            _ => unreachable!(),
         }
     }
 }
@@ -161,6 +200,18 @@ impl Command {
         match self.effect {
             Effect::Scale { from, to } => Some((from, to)),
             Effect::VecScale { from, to } => Some((from[1], to[1])),
+            _ => None,
+        }
+    }
+    pub fn uniform_scale(&self) -> Option<(f32, f32)> {
+        match self.effect {
+            Effect::Scale { from, to } => Some((from, to)),
+            _ => None,
+        }
+    }
+    pub fn vector_scale(&self) -> Option<([f32; 2], [f32; 2])> {
+        match self.effect {
+            Effect::VecScale { from, to } => Some((from, to)),
             _ => None,
         }
     }

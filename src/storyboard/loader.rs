@@ -25,8 +25,10 @@ pub fn load_beatmap(map_path: &Path, strip_background: bool) -> Option<LoadedSto
 
     let osu_text = std::fs::read_to_string(map_path).ok()?;
 
-    // 谱组共用 .osb(目录下第一个;同组多份属于异常打包,取稳定序第一个)。
-    let shared = std::fs::read_dir(&root)
+    // 谱组共用 .osb：优先匹配 lazer `getMainStoryboardFilename`
+    // (`{Artist} - {Title} ({Creator}).osb`)，未找到时回退到目录内字母序首个 .osb。
+    let expected_osb = expected_main_osb_filename(&osu_text);
+    let osb_paths: Vec<PathBuf> = std::fs::read_dir(&root)
         .ok()
         .map(|entries| {
             entries
@@ -38,10 +40,23 @@ pub fn load_beatmap(map_path: &Path, strip_background: bool) -> Option<LoadedSto
                         .map(|e| e.eq_ignore_ascii_case("osb"))
                         .unwrap_or(false)
                 })
-                .collect::<Vec<_>>()
+                .collect()
         })
-        .and_then(|paths| paths.into_iter().min_by(|a, b| a.file_name().cmp(&b.file_name())))
-        .and_then(|p| std::fs::read_to_string(p).ok());
+        .unwrap_or_default();
+
+    let chosen_osb = expected_osb
+        .as_deref()
+        .and_then(|exp| {
+            osb_paths.iter().find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(exp))
+            })
+        })
+        .cloned()
+        .or_else(|| osb_paths.into_iter().min_by(|a, b| a.file_name().cmp(&b.file_name())));
+
+    let shared = chosen_osb.and_then(|p| std::fs::read_to_string(p).ok());
 
     let story = load_from_texts(&osu_text, shared.as_deref(), strip_background)?;
     Some(LoadedStoryboard { story, root })
@@ -52,7 +67,8 @@ pub fn load_beatmap(map_path: &Path, strip_background: bool) -> Option<LoadedSto
 /// 不落地复制)。合并与剔除规则与 [`load_beatmap`] 完全一致;两者都空
 /// 返回 `None`。`osb_text` 为 `None` 时只用 `.osu` 自身的 Events。
 pub fn load_from_texts(osu_text: &str, osb_text: Option<&str>, strip_background: bool) -> Option<Storyboard> {
-    let mut story = parser::parse(osu_text).ok()?;
+    let mut variables = Vec::new();
+    let mut story = parser::parse_with_variables(osu_text, &mut variables).ok()?;
 
     if let Some(text) = osb_text {
         // 稳定版中谱面背景图由 .osb 接管:编辑器把背景写成 .osb 首个精灵并用
@@ -60,13 +76,14 @@ pub fn load_from_texts(osu_text: &str, osb_text: Option<&str>, strip_background:
         if strip_background {
             story.elements.retain(|e| !e.sprite().always_visible);
         }
-        if let Ok(shared_story) = parser::parse(text) {
+        if let Ok(shared_story) = parser::parse_with_variables(text, &mut variables) {
             story.elements.extend(shared_story.elements);
             story.videos.extend(shared_story.videos);
             story.samples.extend(shared_story.samples);
             if story.widescreen.is_none() {
                 story.widescreen = shared_story.widescreen;
             }
+            story.use_skin_sprites |= shared_story.use_skin_sprites;
         }
     }
 
@@ -78,8 +95,122 @@ pub fn load_from_texts(osu_text: &str, osb_text: Option<&str>, strip_background:
     if story.elements.is_empty() && story.videos.is_empty() {
         return None;
     }
-    if story.widescreen.is_none() {
-        story.widescreen = Some(true);
-    }
     Some(story)
+}
+
+/// 对应 lazer `WorkingBeatmapCache.getMainStoryboardFilename`：
+/// `(Artist.len > 0 ? "{Artist} - {Title}" : AudioFileStem) + (Creator.len > 0 ? " ({Creator})" : "") + ".osb"`，
+/// 并剔除非法文件名字符。
+fn expected_main_osb_filename(osu_text: &str) -> Option<String> {
+    let mut section = "";
+    let mut artist = String::new();
+    let mut title = String::new();
+    let mut creator = String::new();
+    let mut audio_file = String::new();
+
+    for raw in osu_text.strip_prefix('\u{feff}').unwrap_or(osu_text).lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed;
+            continue;
+        }
+        if section.eq_ignore_ascii_case("[General]") {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("AudioFilename") {
+                    audio_file = v.trim().to_string();
+                }
+            }
+        } else if section.eq_ignore_ascii_case("[Metadata]") {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                match k.trim() {
+                    k if k.eq_ignore_ascii_case("Artist") => artist = v.trim().to_string(),
+                    k if k.eq_ignore_ascii_case("Title") => title = v.trim().to_string(),
+                    k if k.eq_ignore_ascii_case("Creator") => creator = v.trim().to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let base = if !artist.is_empty() {
+        format!("{artist} - {title}")
+    } else {
+        let stem = Path::new(&audio_file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem.is_empty() {
+            return None;
+        }
+        stem.to_string()
+    };
+
+    let full = if !creator.is_empty() {
+        format!("{base} ({creator}).osb")
+    } else {
+        format!("{base}.osb")
+    };
+    Some(sanitize_filename(&full))
+}
+
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .filter(|&c| (c as u32) >= 0x20 && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storyboard::timeline::CompiledStoryboard;
+
+    #[test]
+    fn omitted_widescreen_defaults_to_false_on_compile() {
+        let osu = "[General]\nAudioFilename: a.mp3\n[Events]\nSprite,Background,Centre,\"a.png\",320,240\n F,0,0,100,1\n";
+        let story = load_from_texts(osu, None, false).unwrap();
+        assert_eq!(story.widescreen, None);
+        let compiled = CompiledStoryboard::compile(story);
+        assert!(!compiled.widescreen);
+    }
+
+    #[test]
+    fn osu_variables_apply_inside_shared_osb() {
+        let osu = "[Variables]\n$img=sb/shared.png\n[Events]\n";
+        let osb = "[Events]\nSprite,Background,Centre,\"$img\",320,240\n F,0,0,100,1\n";
+        let story = load_from_texts(osu, Some(osb), false).unwrap();
+        assert_eq!(story.elements[0].sprite().path, "sb/shared.png");
+    }
+
+    #[test]
+    fn load_beatmap_prefers_matching_main_osb_filename() {
+        let dir = std::env::temp_dir().join(format!("osu_parse_loader_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let osu_path = dir.join("map.osu");
+        std::fs::write(
+            &osu_path,
+            "[General]\nAudioFilename: audio.mp3\n\
+             [Metadata]\nTitle: Song\nArtist: Composer\nCreator: Mapper\n\
+             [Events]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("aaa_other.osb"),
+            "[Events]\nSprite,Background,Centre,\"wrong.png\",320,240\n F,0,0,100,1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Composer - Song (Mapper).osb"),
+            "[Events]\nSprite,Background,Centre,\"right.png\",320,240\n F,0,0,100,1\n",
+        )
+        .unwrap();
+
+        let loaded = load_beatmap(&osu_path, true).unwrap();
+        assert_eq!(loaded.story.elements[0].sprite().path, "right.png");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
