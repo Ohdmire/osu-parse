@@ -595,10 +595,9 @@ fn apply_stacking_old(objects: &mut [ProcObject], stack_leniency: f32) {
         let mut slider_stack = 0;
 
         let position = objects[i].position;
-        let position2 = if objects[i].is_slider() {
-            objects[i].end_position
-        } else {
-            objects[i].position
+        let position2 = match &objects[i].kind {
+            ProcKind::Slider { path, .. } => objects[i].position + path.position_at(1.0),
+            _ => objects[i].position,
         };
 
         let threshold = stack_threshold(&objects[i], stack_leniency) as f64;

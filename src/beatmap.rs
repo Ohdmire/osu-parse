@@ -598,15 +598,12 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
                     first_object,
                     last_object_is_spinner,
                 )?;
-                // Assign slider SV from the difficulty point active at this time.
-                flush_pending(&mut pending_time, &mut pending_diff, &mut timing_points, &mut difficulty_points);
-                let sv = difficulty_point_at_time(&difficulty_points, obj.start_time);
                 let is_spinner = matches!(obj.raw, RawHitObject::Spinner { .. });
                 objects.push(ParsedObject {
                     start_time: obj.start_time,
                     new_combo: obj.new_combo,
                     raw: obj.raw,
-                    slider_velocity_multiplier: sv,
+                    slider_velocity_multiplier: 1.0,
                     combo_offset: obj.combo_offset,
                 });
                 first_object = false;
@@ -721,7 +718,9 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
     difficulty.slider_tick_rate = difficulty.slider_tick_rate.clamp(0.5, 8.0);
 
     // Sort timing points & dedupe difficulty points (mirrors ControlPointInfo.Add redundancy).
+    // Note: sort by time first so out-of-order [TimingPoints] resolve correctly.
     timing_points.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
+    difficulty_points.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
     let mut deduped: Vec<DifficultyPoint> = Vec::new();
     for pt in difficulty_points {
         // Last point at the same time replaces the previous one; redundant
@@ -743,10 +742,13 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
             deduped.push(pt);
         }
     }
-    deduped.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
     difficulty_points = deduped;
 
-    // Stable sort hit objects by start time (LINQ OrderBy is stable).
+    // Resolve each object's SV against the sorted & deduplicated difficulty points,
+    // then stable-sort hit objects by start time (LINQ OrderBy is stable).
+    for obj in &mut objects {
+        obj.slider_velocity_multiplier = difficulty_point_at_time(&difficulty_points, obj.start_time);
+    }
     objects.sort_by(|a, b| a.start_time.partial_cmp(&b.start_time).unwrap());
 
     let sample_data = crate::samples::parse(content);
