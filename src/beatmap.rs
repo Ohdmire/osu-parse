@@ -203,6 +203,31 @@ fn point_at<T: Copy>(points: &[T], t: f64, time_of: impl Fn(&T) -> f64) -> Optio
         }
 }
 
+/// Collapses sorted `(time, kiai_active)` transitions into merged `(start_ms, end_ms)` intervals,
+/// closing any trailing active kiai section at `end_time_ms`.
+pub fn extract_kiai_ranges(points: &[(f64, bool)], end_time_ms: f64) -> Vec<(f64, f64)> {
+    let mut ranges = Vec::new();
+    let mut cur_start: Option<f64> = None;
+    for &(t, active) in points {
+        match (cur_start, active) {
+            (None, true) => cur_start = Some(t),
+            (Some(s), false) => {
+                if t > s {
+                    ranges.push((s, t));
+                }
+                cur_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = cur_start {
+        if end_time_ms > s {
+            ranges.push((s, end_time_ms));
+        }
+    }
+    ranges
+}
+
 impl Beatmap {
     /// `CustomColours[key]`: the last `[Colours]` line with this exact key
     /// (lazer stores into a dictionary, so a later duplicate overwrites).
@@ -212,6 +237,27 @@ impl Beatmap {
             .rev()
             .find(|(k, _)| k == key)
             .map(|(_, rgb)| *rgb)
+    }
+
+    /// Kiai sections as `(start_ms, end_ms)` intervals derived from `[TimingPoints]`
+    /// effect flags (`effects & 1 != 0`). If `end_time_ms` is `None`, any trailing
+    /// open Kiai section closes at the last object's end/start time.
+    pub fn kiai_ranges(&self, end_time_ms: Option<f64>) -> Vec<(f64, f64)> {
+        let fallback_end = end_time_ms.unwrap_or_else(|| {
+            self.objects
+                .iter()
+                .map(|o| match o.raw {
+                    RawHitObject::Spinner { end_time } => end_time,
+                    _ => o.start_time,
+                })
+                .fold(0.0, f64::max)
+        });
+        let pts: Vec<(f64, bool)> = self
+            .difficulty_points
+            .iter()
+            .map(|dp| (dp.time, (dp.effects & 1) != 0))
+            .collect();
+        extract_kiai_ranges(&pts, fallback_end)
     }
 
     pub fn timing_point_at(&self, t: f64) -> TimingPoint {
@@ -1088,5 +1134,24 @@ mod tests {
             RawHitObject::Slider { repeat_count, .. } => assert_eq!(*repeat_count, 9000),
             _ => panic!("expected slider"),
         }
+    }
+
+    #[test]
+    fn extract_kiai_ranges_merges_and_closes_trailing() {
+        let pts = vec![(0.0, false), (1000.0, true), (2000.0, true), (5000.0, false), (8000.0, true)];
+        assert_eq!(extract_kiai_ranges(&pts, 10000.0), vec![(1000.0, 5000.0), (8000.0, 10000.0)]);
+        assert_eq!(extract_kiai_ranges(&[(500.0, true), (500.0, false)], 1000.0), vec![]);
+
+        let map = decode(
+            "osu file format v14\n\
+             [TimingPoints]\n\
+             0,500,4,1,0,100,1,0\n\
+             2000,-100,4,1,0,100,0,1\n\
+             6000,-100,4,1,0,100,0,0\n\
+             [HitObjects]\n\
+             256,192,1000,1,0,0:0:0:0:\n",
+        )
+        .unwrap();
+        assert_eq!(map.kiai_ranges(Some(9000.0)), vec![(2000.0, 6000.0)]);
     }
 }

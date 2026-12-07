@@ -32,6 +32,10 @@ pub struct Mods {
     pub nightcore: bool,
     pub flashlight: bool,
     pub spun_out: bool,
+    pub relax: bool,
+    pub relax_perfect_timing: bool,
+    pub autopilot: bool,
+    pub autoplay: bool,
     pub score_v2: bool,
     pub touch_device: bool,
 
@@ -53,18 +57,10 @@ pub struct Mods {
 impl Mods {
     /// `OsuRuleset.ConvertFromLegacyMods` + ModClassic append for stable scores.
     pub fn from_legacy(mods: u32, is_legacy_score: bool) -> Result<Mods, String> {
-        if mods & legacy_bits::RELAX != 0 {
-            return Err("Relax replays are not supported".into());
-        }
-        if mods & legacy_bits::AUTOPILOT != 0 {
-            return Err("Autopilot replays are not supported".into());
-        }
-        if mods & legacy_bits::AUTO != 0 {
-            return Err("Autoplay replays are not supported".into());
-        }
-        if mods & legacy_bits::SPUN_OUT != 0 {
-            return Err("Spun Out replays are not supported".into());
-        }
+        let relax = mods & legacy_bits::RELAX != 0;
+        let autopilot = mods & legacy_bits::AUTOPILOT != 0;
+        let autoplay = mods & legacy_bits::AUTO != 0;
+        let spun_out = mods & legacy_bits::SPUN_OUT != 0;
 
         // NC takes precedence over DT; PF over SD.
         let double_time = mods & legacy_bits::DOUBLETIME != 0 && mods & legacy_bits::NIGHTCORE == 0;
@@ -91,7 +87,11 @@ impl Mods {
             half_time: mods & legacy_bits::HALFTIME != 0,
             nightcore,
             flashlight: mods & legacy_bits::FLASHLIGHT != 0,
-            spun_out: false,
+            spun_out,
+            relax,
+            relax_perfect_timing: false,
+            autopilot,
+            autoplay,
             score_v2: mods & legacy_bits::SCOREV2 != 0,
             touch_device: mods & legacy_bits::TOUCH_DEVICE != 0,
             rate,
@@ -134,6 +134,15 @@ impl Mods {
         if self.flashlight {
             multiplier *= 1.2;
         }
+        if self.relax {
+            multiplier *= 0.1;
+        }
+        if self.autopilot {
+            multiplier *= 0.1;
+        }
+        if self.spun_out {
+            multiplier *= 0.95;
+        }
         if self.classic {
             // `Single<OsuModClassic>`: 0.985 with note lock, 0.96 without.
             multiplier *= if self.classic_note_lock { 0.985 } else { 0.96 };
@@ -154,6 +163,10 @@ impl Mods {
         if self.nightcore { names.push("NC"); }
         if self.half_time { names.push("HT"); }
         if self.flashlight { names.push("FL"); }
+        if self.spun_out { names.push("SO"); }
+        if self.relax { names.push("RX"); }
+        if self.autopilot { names.push("AP"); }
+        if self.autoplay { names.push("AT"); }
         if self.score_v2 { names.push("SV2"); }
         if self.touch_device { names.push("TD"); }
         if self.classic { names.push("Classic"); }
@@ -170,4 +183,32 @@ fn double_time_multiplier(speed_change: f64) -> f64 {
 
 fn half_time_multiplier(speed_change: f64) -> f64 {
     (speed_change * 20.0) as i32 as f64 / 20.0 * 1.4 - 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_legacy_supports_relax_autopilot_autoplay_spun_out() {
+        let rx = Mods::from_legacy(legacy_bits::RELAX, false).unwrap();
+        assert!(rx.relax && !rx.relax_perfect_timing);
+        assert!((rx.score_multiplier_v2() - 0.1).abs() < 1e-9);
+        assert_eq!(rx.describe(), "RX");
+
+        let ap = Mods::from_legacy(legacy_bits::AUTOPILOT, true).unwrap();
+        assert!(ap.autopilot && ap.classic);
+        assert!((ap.score_multiplier_v2() - 0.1 * 0.985).abs() < 1e-9);
+        assert_eq!(ap.describe(), "AP,Classic");
+
+        let at = Mods::from_legacy(legacy_bits::AUTO, false).unwrap();
+        assert!(at.autoplay);
+        assert!((at.score_multiplier_v2() - 1.0).abs() < 1e-9);
+        assert_eq!(at.describe(), "AT");
+
+        let so = Mods::from_legacy(legacy_bits::SPUN_OUT | legacy_bits::HIDDEN, false).unwrap();
+        assert!(so.spun_out && so.hidden);
+        assert!((so.score_multiplier_v2() - 0.95 * 1.04).abs() < 1e-9);
+        assert_eq!(so.describe(), "HD,SO");
+    }
 }

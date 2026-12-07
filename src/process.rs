@@ -98,6 +98,8 @@ pub struct ProcessedBeatmap {
     /// `[Events]` break periods, carried through for the health
     /// processor's no-drain periods (`DrainingHealthProcessor`).
     pub breaks: Vec<(f64, f64)>,
+    /// Kiai sections as `(start_ms, end_ms)` intervals (`effects & 1 != 0`).
+    pub kiai_ranges: Vec<(f64, f64)>,
 }
 
 /// Applies difficulty mods to a copy of the difficulty
@@ -343,8 +345,15 @@ pub fn process(
     }
 
     let _ = classic_slider_behaviour;
+    let last_end = objects.iter().map(|o| o.end_time).fold(0.0, f64::max);
+    let kiai_ranges = beatmap.kiai_ranges(Some(last_end));
 
-    ProcessedBeatmap { difficulty, objects, breaks: beatmap.breaks.clone() }
+    ProcessedBeatmap {
+        difficulty,
+        objects,
+        breaks: beatmap.breaks.clone(),
+        kiai_ranges,
+    }
 }
 
 /// Port of `SliderEventGenerator.Generate` (skipping LegacyLastTick).
