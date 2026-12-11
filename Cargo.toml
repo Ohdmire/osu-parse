@@ -4,6 +4,8 @@ version = "0.2.8"
 edition = "2024"
 license = "MIT"
 description = "Shared osu! file parsers: .osu beatmaps, .osb storyboards, .osr replays (line-accurate ports of osu!lazer decoders)"
+readme = "README.md"
+repository = "https://github.com/Ohdmire/osu-parse"
 
 [dependencies]
 lzma-rs = "0.3.0"
