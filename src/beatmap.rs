@@ -731,25 +731,6 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
         return Err(format!("only osu!standard beatmaps are supported (mode {})", mode));
     }
 
-    // `LegacyBeatmapDecoder.postProcessBreaks`: the first hit object after a
-    // break starts a new combo. Both lists are walked in file order (lazer
-    // does not sort breaks), and the pending flag survives objects that
-    // already start a combo.
-    if !breaks.is_empty() {
-        let mut current_break = 0usize;
-        let mut force_new_combo = false;
-        for obj in &mut objects {
-            while current_break < breaks.len() && breaks[current_break].1 < obj.start_time {
-                force_new_combo = true;
-                current_break += 1;
-            }
-            if force_new_combo && !obj.new_combo {
-                obj.new_combo = true;
-                force_new_combo = false;
-            }
-        }
-    }
-
     // AR defaults to OD when missing.
     if !has_approach_rate {
         difficulty.ar = difficulty.od;
@@ -796,6 +777,25 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
         obj.slider_velocity_multiplier = difficulty_point_at_time(&difficulty_points, obj.start_time);
     }
     objects.sort_by(|a, b| a.start_time.partial_cmp(&b.start_time).unwrap());
+
+    // `LegacyBeatmapDecoder.postProcessBreaks`: run AFTER stably sorting hit
+    // objects by start time; the first hit object after each break starts a
+    // new combo and ALWAYS clears `force_new_combo` (`h.NewCombo |= forceNewCombo;
+    // forceNewCombo = false;`), so it never leaks to the second object.
+    if !breaks.is_empty() {
+        let mut current_break = 0usize;
+        let mut force_new_combo = false;
+        for obj in &mut objects {
+            while current_break < breaks.len() && breaks[current_break].1 < obj.start_time {
+                force_new_combo = true;
+                current_break += 1;
+            }
+            if force_new_combo {
+                obj.new_combo = true;
+                force_new_combo = false;
+            }
+        }
+    }
 
     let sample_data = crate::samples::parse(content);
 
@@ -883,10 +883,18 @@ fn parse_hit_object_line(
     }
 
     let obj_type = parse_i32(split[3]) as u32;
+    let is_spinner = obj_type & (1 << 3) != 0;
     let combo_flag = obj_type & (1 << 2) != 0;
-    let combo_offset = (obj_type & (0b111 << 4)) >> 4;
-
-    let new_combo = first_object || last_object_is_spinner || combo_flag;
+    let raw_combo_offset = (obj_type & (0b111 << 4)) >> 4;
+    // `ConvertHitObjectParser.cs`: spinners never carry combo offset, and
+    // circles/sliders only keep `combo_offset` when the raw `NewCombo` flag
+    // (`combo_flag`) is set — forced new combos ignore stale offset bits.
+    let combo_offset = if !is_spinner && combo_flag { raw_combo_offset } else { 0 };
+    let new_combo = if is_spinner {
+        combo_flag
+    } else {
+        first_object || last_object_is_spinner || combo_flag
+    };
 
     let raw = if obj_type & 1 != 0 {
         // Circle
@@ -1051,10 +1059,10 @@ mod tests {
     }
 
     #[test]
-    fn break_new_combo_skips_an_object_that_already_starts_one() {
-        // The pending flag survives a `new combo` bit and lands on the next
-        // object that does not already start a combo (lazer's `if (forceNewCombo
-        // && !h.NewCombo)`).
+    fn break_new_combo_consumes_flag_even_when_object_already_starts_one() {
+        // Matches `LegacyBeatmapDecoder.postProcessBreaks`:
+        // `h.NewCombo |= forceNewCombo; forceNewCombo = false;`
+        // so the flag does NOT leak onto the second object after a break.
         let map = decode(
             "osu file format v14\n\
              [Events]\n\
@@ -1066,7 +1074,49 @@ mod tests {
         .unwrap();
 
         assert!(map.objects[0].new_combo); // already new (combo flag bit 2)
-        assert!(map.objects[1].new_combo); // forced by the break
+        assert!(!map.objects[1].new_combo); // flag was consumed on objects[0]
+    }
+
+    #[test]
+    fn break_post_process_runs_after_sorting_hit_objects() {
+        // Out-of-order HitObjects: 2500 is listed before 500, so after sorting
+        // 500 is before the break and 2500 is the first object after it.
+        let map = decode(
+            "osu file format v14\n\
+             [Events]\n\
+             2,1000,2000\n\
+             [HitObjects]\n\
+             256,192,2500,1,0\n\
+             256,192,500,1,0\n\
+             256,192,2600,1,0\n",
+        )
+        .unwrap();
+
+        assert_eq!(map.objects[0].start_time, 500.0);
+        assert_eq!(map.objects[1].start_time, 2500.0);
+        assert!(map.objects[1].new_combo);
+        assert!(!map.objects[2].new_combo);
+    }
+
+    #[test]
+    fn combo_offset_is_zeroed_when_raw_new_combo_bit_is_absent() {
+        // Matches `ConvertHitObjectParser`: type 49 = circle(1) | offset 3 (48), no NC bit (4).
+        // Type 53 = circle(1) | NC(4) | offset 3 (48).
+        // Type 28 = spinner(8) | NC(4) | offset 1 (16).
+        let map = decode(
+            "osu file format v14\n\
+             [HitObjects]\n\
+             255,193,1000,49,0,0:0:0:0:\n\
+             256,192,2000,28,0,3000,0:0:0:0:\n\
+             255,193,4000,53,0,0:0:0:0:\n",
+        )
+        .unwrap();
+
+        assert!(map.objects[0].new_combo);
+        assert_eq!(map.objects[0].combo_offset, 0);
+        assert_eq!(map.objects[1].combo_offset, 0);
+        assert!(map.objects[2].new_combo);
+        assert_eq!(map.objects[2].combo_offset, 3);
     }
 
     #[test]

@@ -66,7 +66,12 @@ pub struct ProcObject {
     /// Combo chain (`OsuHitObject.UpdateComboInformation`).
     pub new_combo: bool,
     pub index_in_current_combo: u32,
-    /// 1-based combo colour index (colour = `(index-1) % colour_count`).
+    /// Combo colour index without `combo_offset` (`IHasComboInformation.ComboIndex`;
+    /// indexed as `index % colour_count` for user skins and Argon).
+    pub combo_index: u32,
+    /// Combo colour index with aggregate `combo_offset`s
+    /// (`IHasComboInformation.ComboIndexWithOffsets`; indexed as
+    /// `index % colour_count` for beatmap `[Colours]`).
     pub combo_index_with_offsets: u32,
 }
 
@@ -93,6 +98,7 @@ impl ProcObject {
 }
 
 pub struct ProcessedBeatmap {
+    pub version: i32,
     pub difficulty: Difficulty,
     pub objects: Vec<ProcObject>,
     /// `[Events]` break periods, carried through for the health
@@ -167,6 +173,7 @@ pub fn process(
                     kind: ProcKind::Circle,
                     new_combo: obj.new_combo,
                     index_in_current_combo: 0,
+                    combo_index: 0,
                     combo_index_with_offsets: 0,
                 });
             }
@@ -272,6 +279,7 @@ pub fn process(
                     kind: ProcKind::Slider { path, nested, velocity, span_count, span_duration, duration },
                     new_combo: obj.new_combo,
                     index_in_current_combo: 0,
+                    combo_index: 0,
                     combo_index_with_offsets: 0,
                 });
             }
@@ -310,6 +318,7 @@ pub fn process(
                     kind: ProcKind::Spinner { spins_required, maximum_bonus_spins, ticks },
                     new_combo: obj.new_combo,
                     index_in_current_combo: 0,
+                    combo_index: 0,
                     combo_index_with_offsets: 0,
                 });
             }
@@ -320,24 +329,33 @@ pub fn process(
     // Stage 2: stacking (PostProcess).
     apply_stacking(&mut objects, beatmap.version, beatmap.stack_leniency);
 
-    // Stage 3: combo chain (`OsuBeatmapProcessor.UpdateComboColours` ->
+    // Stage 3: combo chain (`OsuBeatmapProcessor.PreProcess` ->
     // `UpdateComboInformation` per object, in order).
     {
+        let mut index = 0u32;
         let mut index_with_offsets = 0u32;
         let mut in_current_combo = 0u32;
         let mut prev_is_spinner = false;
 
         for (i, obj) in objects.iter_mut().enumerate() {
             let is_spinner = obj.is_spinner();
-            let starts_new = !is_spinner && (obj.new_combo || i == 0 || prev_is_spinner);
+            let forced_new = !is_spinner && (i == 0 || prev_is_spinner);
+            if forced_new {
+                // `OsuBeatmapProcessor.PreProcess`: keep `new_combo` synced
+                // after sorting so downstream follow-point checks match.
+                obj.new_combo = true;
+            }
+            let starts_new = !is_spinner && (obj.new_combo || forced_new);
 
             if starts_new {
                 in_current_combo = 0;
+                index += 1;
                 let combo_offset = beatmap.objects[i].combo_offset;
                 index_with_offsets += combo_offset + 1;
             }
 
             obj.index_in_current_combo = in_current_combo;
+            obj.combo_index = index;
             obj.combo_index_with_offsets = index_with_offsets;
             in_current_combo += 1;
             prev_is_spinner = is_spinner;
@@ -349,6 +367,7 @@ pub fn process(
     let kiai_ranges = beatmap.kiai_ranges(Some(last_end));
 
     ProcessedBeatmap {
+        version: beatmap.version,
         difficulty,
         objects,
         breaks: beatmap.breaks.clone(),
@@ -728,5 +747,83 @@ mod tests {
         assert_eq!(d.ar, 4.5);
         assert_eq!(d.hp, 3.0);
         assert_eq!(d.od, 4.0);
+    }
+
+    /// Port of osu!lazer `LegacyBeatmapDecoderTest.TestDecodeBeatmapComboOffsetsOsu`
+    /// (`hitobject-combo-offset.osu`).
+    #[test]
+    fn combo_indices_match_lazer_hitobject_combo_offset_fixture() {
+        let osu = "\
+osu file format v14
+[HitObjects]
+255,193,1000,49,0,0:0:0:0:
+256,192,2000,12,0,2000,0:0:0:0:
+255,193,3000,1,0,0:0:0:0:
+256,192,4000,8,0,5000,0:0:0:0:
+255,193,6000,1,0,0:0:0:0:
+256,192,7000,8,0,8000,0:0:0:0:
+255,193,9000,5,0,0:0:0:0:
+256,192,10000,28,0,11000,0:0:0:0:
+255,193,12000,53,0,0:0:0:0:
+256,192,13000,44,0,14000,0:0:0:0:
+256,192,15000,8,0,16000,0:0:0:0:
+255,193,17000,1,0,0:0:0:0:
+";
+        let map = crate::beatmap::decode(osu).unwrap();
+        let processed = process(&map, map.difficulty, false, false);
+        let with_offsets: Vec<(usize, u32)> = [0, 2, 4, 6, 8, 11]
+            .into_iter()
+            .map(|i| (i, processed.objects[i].combo_index_with_offsets))
+            .collect();
+        assert_eq!(with_offsets, vec![(0, 1), (2, 2), (4, 3), (6, 4), (8, 8), (11, 9)]);
+
+        let without_offsets: Vec<(usize, u32)> = [0, 2, 4, 6, 8, 11]
+            .into_iter()
+            .map(|i| (i, processed.objects[i].combo_index))
+            .collect();
+        assert_eq!(without_offsets, vec![(0, 1), (2, 2), (4, 3), (6, 4), (8, 5), (11, 6)]);
+    }
+
+    /// Port of osu!lazer `LegacyBeatmapDecoderTest.TestSpinnerNewComboBetweenObjects`
+    /// (`spinner-between-objects.osu`).
+    #[test]
+    fn combo_indices_match_lazer_spinner_between_objects_fixture() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[TimingPoints]
+0,571.428571428571,4,2,1,5,1,0
+[HitObjects]
+104,95,0,5,0,0:0:0:0:
+256,192,1000,12,0,2000,0:0:0:0:
+178,171,3000,5,0,0:0:0:0:
+178,171,4000,1,0,0:0:0:0:
+256,192,5000,12,0,6000,0:0:0:0:
+178,171,7000,5,0,0:0:0:0:
+178,171,8000,1,0,0:0:0:0:
+256,192,9000,8,0,10000,0:0:0:0:
+178,171,11000,5,0,0:0:0:0:
+178,171,12000,1,0,0:0:0:0:
+256,192,13000,8,0,14000,0:0:0:0:
+178,171,15000,1,0,0:0:0:0:
+178,171,16000,5,0,0:0:0:0:
+256,192,17000,8,0,18000,0:0:0:0:
+178,171,19000,1,0,0:0:0:0:
+178,171,20000,5,0,0:0:0:0:
+256,192,21000,12,0,22000,0:0:0:0:
+178,171,23000,1,0,0:0:0:0:
+";
+        let map = crate::beatmap::decode(osu).unwrap();
+        let processed = process(&map, map.difficulty, false, false);
+        let expected = vec![
+            (0, 1), (2, 2), (3, 2), (5, 3), (6, 3), (8, 4),
+            (9, 4), (11, 5), (12, 6), (14, 7), (15, 8), (17, 9),
+        ];
+        let actual: Vec<(usize, u32)> = expected
+            .iter()
+            .map(|&(i, _)| (i, processed.objects[i].combo_index_with_offsets))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }
