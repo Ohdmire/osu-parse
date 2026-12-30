@@ -23,23 +23,41 @@ enum Group {
     Trigger(CommandTrigger),
 }
 
+enum ActiveTarget {
+    Sprite {
+        sprite: Sprite,
+        is_animation: bool,
+        anim: Option<(u32, f64, LoopType)>,
+    },
+    Video(Video),
+}
+
 struct Cursor {
-    sprite: Option<Sprite>,
-    is_animation: bool,
-    anim: Option<(u32, f32, LoopType)>,
+    target: Option<ActiveTarget>,
     group: Option<Group>,
 }
 
 impl Cursor {
     fn new() -> Cursor {
-        Cursor { sprite: None, is_animation: false, anim: None, group: None }
+        Cursor { target: None, group: None }
+    }
+
+    fn command_lists(&mut self) -> Option<(&mut Vec<Command>, &mut Vec<CommandLoop>, &mut Vec<CommandTrigger>)> {
+        match self.target.as_mut()? {
+            ActiveTarget::Sprite { sprite, .. } => {
+                Some((&mut sprite.commands, &mut sprite.loops, &mut sprite.triggers))
+            }
+            ActiveTarget::Video(v) => Some((&mut v.commands, &mut v.loops, &mut v.triggers)),
+        }
     }
 
     fn flush_group(&mut self) {
-        if let (Some(g), Some(s)) = (self.group.take(), self.sprite.as_mut()) {
-            match g {
-                Group::Loop(l) => s.loops.push(l),
-                Group::Trigger(t) => s.triggers.push(t),
+        if let Some(g) = self.group.take() {
+            if let Some((_, loops, triggers)) = self.command_lists() {
+                match g {
+                    Group::Loop(l) => loops.push(l),
+                    Group::Trigger(t) => triggers.push(t),
+                }
             }
         }
     }
@@ -53,41 +71,54 @@ impl Cursor {
                 Some(Group::Loop(l)) => l.commands.push(cmd),
                 Some(Group::Trigger(t)) => t.commands.push(cmd),
                 None => {
-                    if let Some(s) = self.sprite.as_mut() {
-                        s.commands.push(cmd);
+                    if let Some((commands, _, _)) = self.command_lists() {
+                        commands.push(cmd);
                     }
                 }
             }
             return;
         }
         self.flush_group();
-        if let Some(s) = self.sprite.as_mut() {
-            s.commands.push(cmd);
+        if let Some((commands, _, _)) = self.command_lists() {
+            commands.push(cmd);
         }
     }
 
     fn flush_into(&mut self, sb: &mut Storyboard) {
         self.flush_group();
-        if let Some(s) = self.sprite.take() {
-            if self.is_animation {
-                if let Some((frame_count, frame_delay, loop_type)) = self.anim {
-                    sb.elements.push(Element::Animation(Animation {
-                        base: s,
-                        frame_count,
-                        frame_delay,
-                        loop_type,
-                    }));
+        match self.target.take() {
+            Some(ActiveTarget::Sprite { sprite, is_animation, anim }) => {
+                if is_animation {
+                    if let Some((frame_count, frame_delay, loop_type)) = anim {
+                        sb.elements.push(Element::Animation(Animation {
+                            base: sprite,
+                            frame_count,
+                            frame_delay,
+                            loop_type,
+                        }));
+                    } else {
+                        sb.warnings.push("Animation 元素缺少帧数/帧间隔，按 Sprite 处理".into());
+                        sb.elements.push(Element::Sprite(sprite));
+                    }
                 } else {
-                    sb.warnings.push("Animation 元素缺少帧数/帧间隔，按 Sprite 处理".into());
-                    sb.elements.push(Element::Sprite(s));
+                    sb.elements.push(Element::Sprite(sprite));
                 }
-            } else {
-                sb.elements.push(Element::Sprite(s));
             }
+            Some(ActiveTarget::Video(v)) => sb.videos.push(v),
+            None => {}
         }
-        self.is_animation = false;
-        self.anim = None;
     }
+}
+
+/// 对齐 lazer `SupportedExtensions.VIDEO_EXTENSIONS`。
+fn is_video_extension(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some(dot) = name.rfind('.') else { return false };
+    let ext = &name[dot..];
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        ".mp4" | ".mov" | ".avi" | ".flv" | ".mpg" | ".wmv" | ".m4v"
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,13 +141,22 @@ pub fn parse_with_variables(
     input: &str,
     variables: &mut Vec<(String, String)>,
 ) -> Result<Storyboard, ParseError> {
+    let mut version = 14;
+    parse_with_state(input, variables, &mut version)
+}
+
+/// 解析 `.osb` / `.osu` 文本，同时读写共享的 `[Variables]` 变量表与 `FormatVersion`，
+/// 以便 `.osu` 中定义的变量与文件版本号（影响 v6 以前的动画帧间隔换算）
+/// 在同一谱组的 `.osb` 中继续生效（与 lazer `LegacyStoryboardDecoder` 跨流复用实例一致）。
+pub fn parse_with_state(
+    input: &str,
+    variables: &mut Vec<(String, String)>,
+    version: &mut i32,
+) -> Result<Storyboard, ParseError> {
     let mut sb = Storyboard::default();
     let mut cur = Cursor::new();
     let mut section = Section::Events;
     let mut current_layer = Layer::Background;
-    // 无文件头时与 `LegacyStoryboardDecoder()` 一样用 LATEST_VERSION(14)，
-    // 不套用 v6 以前的动画帧间隔公式。
-    let mut version: i32 = 14;
 
     // .osu/.osb 常带 UTF-8 BOM 与 "osu file format vNN" 头行
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -128,7 +168,7 @@ pub fn parse_with_variables(
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("osu file format v") {
-            version = rest.trim().parse().unwrap_or(14);
+            *version = rest.trim().parse().unwrap_or(*version);
             continue;
         }
 
@@ -164,8 +204,8 @@ pub fn parse_with_variables(
             continue;
         }
         if section == Section::Variables {
-            let line = strip_inline_comment(line);
-            // SplitKeyVal(line, '=', trim: false)：不裁掉键值两端空白。
+            let line = strip_inline_comment(line).trim_end();
+            // SplitKeyVal(line, '=', trim: false)：不裁掉键值两端空白，但 LegacyDecoder 已对整行 TrimEnd()。
             if let Some((key, value)) = line.split_once('=') {
                 if !key.is_empty() {
                     if let Some((_, existing)) = variables.iter_mut().find(|(k, _)| k == key) {
@@ -215,7 +255,11 @@ pub fn parse_with_variables(
         }
 
         // 按首个 token 分发：元素/组行与命令行都可能带缩进（真实 .osb 中 L/T 组行
-        // 通常缩进一格、组内命令两格），因此不做缩进判断，只看关键字。
+        // 通常缩进一格、组内命令两格）；depth < 2 时先关闭当前 L/T 组，避免
+        // 解析失败或未知的 depth==1 行留下残留组吞并后续命令。
+        if depth < 2 {
+            cur.flush_group();
+        }
         let first_token = trimmed.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
         if matches!(first_token.as_str(), "l" | "t") || !is_command_letter(&first_token) {
             let f = split_csv(trimmed);
@@ -226,32 +270,33 @@ pub fn parse_with_variables(
                 "4" | "6" if f.len() >= 5 => {
                     cur.flush_into(&mut sb);
                     let is_animation = first_token == "6";
-                    // 数字行的层/原点是位置参数(层是 0-4 的数字)
-                    match parse_element_line(&f, is_animation, Layer::Background, version) {
+                    // 数字行的层/原点是位置参数(层是 0-5 的数字)
+                    match parse_element_line(&f, is_animation, Layer::Background, *version, true) {
                         Ok((sprite, anim)) => {
-                            cur.sprite = Some(sprite);
-                            cur.is_animation = is_animation;
-                            cur.anim = anim;
+                            cur.target = Some(ActiveTarget::Sprite { sprite, is_animation, anim });
                         }
                         Err(e) => sb.warnings.push(format!("跳过元素行 “{trimmed}”: {e}")),
                     }
                 }
                 "5" if f.len() >= 4 => {
                     cur.flush_into(&mut sb);
+                    let layer = Layer::from_token(&f[2])
+                        .map(|l| l.legacy_id())
+                        .or_else(|| parse_f32(&f[2]).map(|v| v as i32))
+                        .unwrap_or(0);
                     sb.samples.push(Sample {
-                        time: parse_f32(&f[1]).unwrap_or(0.0),
-                        layer: parse_f32(&f[2]).unwrap_or(0.0) as i32,
+                        time: parse_f64(&f[1]).unwrap_or(0.0),
+                        layer,
                         path: f[3].clone(),
                         volume: f.get(4).and_then(|v| parse_f32(v)).unwrap_or(100.0),
                     });
                 }
                 "sprite" | "animation" => {
                     cur.flush_into(&mut sb);
-                    match parse_element_line(&f, first_token == "animation", current_layer, version) {
+                    let is_animation = first_token == "animation";
+                    match parse_element_line(&f, is_animation, current_layer, *version, false) {
                         Ok((sprite, anim)) => {
-                            cur.sprite = Some(sprite);
-                            cur.is_animation = first_token == "animation";
-                            cur.anim = anim;
+                            cur.target = Some(ActiveTarget::Sprite { sprite, is_animation, anim });
                         }
                         Err(e) => sb.warnings.push(format!("跳过元素行 “{trimmed}”: {e}")),
                     }
@@ -259,9 +304,13 @@ pub fn parse_with_variables(
                 "sample" => {
                     cur.flush_into(&mut sb);
                     if f.len() >= 4 {
+                        let layer = Layer::from_token(&f[2])
+                            .map(|l| l.legacy_id())
+                            .or_else(|| parse_f32(&f[2]).map(|v| v as i32))
+                            .unwrap_or(0);
                         sb.samples.push(Sample {
-                            time: parse_f32(&f[1]).unwrap_or(0.0),
-                            layer: parse_f32(&f[2]).unwrap_or(0.0) as i32,
+                            time: parse_f64(&f[1]).unwrap_or(0.0),
+                            layer,
                             path: f[3].clone(),
                             volume: f.get(4).and_then(|v| parse_f32(v)).unwrap_or(100.0),
                         });
@@ -271,14 +320,19 @@ pub fn parse_with_variables(
                 }
                 "video" => {
                     cur.flush_into(&mut sb);
-                    if f.len() >= 3 {
-                        sb.videos.push(Video { start_time: parse_f32(&f[1]).unwrap_or(0.0), path: f[2].clone() });
+                    if f.len() >= 3 && is_video_extension(&f[2]) {
+                        cur.target = Some(ActiveTarget::Video(Video {
+                            start_time: parse_f64(&f[1]).unwrap_or(0.0),
+                            path: f[2].clone(),
+                            commands: Vec::new(),
+                            loops: Vec::new(),
+                            triggers: Vec::new(),
+                        }));
                     }
                 }
                 "l" => {
-                    if cur.sprite.is_some() {
-                        cur.flush_group();
-                        let start = f.get(1).and_then(|s| parse_f32(s)).unwrap_or(0.0);
+                    if cur.target.is_some() {
+                        let start = f.get(1).and_then(|s| parse_f64(s)).unwrap_or(0.0);
                         // L,start,count 的 count 是播放次数而非重复次数:
                         // 0 表示播放一次(lazer 传 repeatCount=count-1、
                         // TotalIterations=repeat+1,stable 同)。存原始 0 会让
@@ -286,7 +340,7 @@ pub fn parse_with_variables(
                         // 以默认变换永久显示(My Love 的巨大字幕残留即此因)。
                         let count = f
                             .get(2)
-                            .and_then(|s| parse_f32(s))
+                            .and_then(|s| parse_f64(s))
                             .unwrap_or(1.0)
                             .max(0.0) as u32;
                         cur.group = Some(Group::Loop(CommandLoop {
@@ -297,14 +351,13 @@ pub fn parse_with_variables(
                     }
                 }
                 "t" => {
-                    if cur.sprite.is_some() {
-                        cur.flush_group();
+                    if cur.target.is_some() {
                         // 缺省窗口是 MinValue..MaxValue（整段时间都 ActiveAt）。
                         // 第 5 字段取负后是 GroupNumber，不是循环次数。
                         cur.group = Some(Group::Trigger(CommandTrigger {
                             trigger_name: f.get(1).cloned().unwrap_or_default(),
-                            start_time: f.get(2).and_then(|s| parse_f32(s)).unwrap_or(f32::NEG_INFINITY),
-                            end_time: f.get(3).and_then(|s| parse_f32(s)).unwrap_or(f32::INFINITY),
+                            start_time: f.get(2).and_then(|s| parse_f64(s)).unwrap_or(f64::NEG_INFINITY),
+                            end_time: f.get(3).and_then(|s| parse_f64(s)).unwrap_or(f64::INFINITY),
                             group_number: f
                                 .get(4)
                                 .and_then(|s| s.trim().parse::<i32>().ok())
@@ -315,14 +368,15 @@ pub fn parse_with_variables(
                     }
                 }
                 "0" => {
-                    // 旧版背景: 0,offset,"bg.jpg",x,y
-                    if f.len() >= 5 && cur.sprite.is_none() {
+                    // 旧版背景: 0,offset,"bg.jpg"[,x,y]
+                    cur.flush_into(&mut sb);
+                    if f.len() >= 3 {
                         sb.elements.push(Element::Sprite(Sprite {
                             layer: Layer::Background,
                             origin: Origin::TopLeft,
                             path: f[2].clone(),
-                            x: parse_f32(&f[3]).unwrap_or(0.0),
-                            y: parse_f32(&f[4]).unwrap_or(0.0),
+                            x: f.get(3).and_then(|s| parse_f32(s)).unwrap_or(0.0),
+                            y: f.get(4).and_then(|s| parse_f32(s)).unwrap_or(0.0),
                             always_visible: true,
                             commands: Vec::new(),
                             loops: Vec::new(),
@@ -333,12 +387,24 @@ pub fn parse_with_variables(
                 "1" => {
                     // 旧版视频: 1,offset,"video.mp4"
                     cur.flush_into(&mut sb);
-                    if f.len() >= 3 {
-                        sb.videos.push(Video { start_time: parse_f32(&f[1]).unwrap_or(0.0), path: f[2].clone() });
+                    if f.len() >= 3 && is_video_extension(&f[2]) {
+                        cur.target = Some(ActiveTarget::Video(Video {
+                            start_time: parse_f64(&f[1]).unwrap_or(0.0),
+                            path: f[2].clone(),
+                            commands: Vec::new(),
+                            loops: Vec::new(),
+                            triggers: Vec::new(),
+                        }));
                     }
                 }
-                "2" | "break" => { /* Break Periods，忽略 */ }
+                "2" | "break" | "3" => {
+                    // Break Periods / Colour 事件：关闭前一个精灵（对齐 lazer depth==0 复位）
+                    cur.flush_into(&mut sb);
+                }
                 _ => {
+                    if depth == 0 {
+                        cur.flush_into(&mut sb);
+                    }
                     sb.warnings.push(format!("忽略无法识别的行: {trimmed}"));
                 }
             }
@@ -393,47 +459,68 @@ fn is_command_letter(tok: &str) -> bool {
     matches!(tok, "f" | "m" | "mx" | "my" | "s" | "v" | "r" | "c" | "p")
 }
 
+const MAX_COORDINATE_VALUE: f32 = 131_072.0;
+
 /// 解析 Sprite/Animation 元素行。返回 (精灵, 动画参数)。
 fn parse_element_line(
     f: &[String],
     is_animation: bool,
     default_layer: Layer,
     version: i32,
-) -> Result<(Sprite, Option<(u32, f32, LoopType)>), String> {
+    require_explicit_layer: bool,
+) -> Result<(Sprite, Option<(u32, f64, LoopType)>), String> {
     // 兼容两种形式：
     //   Sprite,layer,origin,path,x,y            （显式层）
     //   Sprite,origin,path,x,y                  （层由注释区块决定）
     let needed = if is_animation { 6 } else { 4 }; // 无层形式的最少参数量
     let mut i = 1;
     let mut layer = default_layer;
-    if f.len() > i + 1 {
-        if let (Some(l), true) = (
-            Layer::from_token(&f[i]),
-            Origin::from_token(&f[i + 1]).is_some(),
-        ) {
-            // 消费层参数后，剩余 token 需仍够 origin,path,x,y(,count,delay[,loop])
-            if f.len() - (i + 1) >= needed {
+    if f.len() >= 2 + needed {
+        if let Some(l) = Layer::from_token(&f[1]) {
+            let has_explicit_layer = require_explicit_layer
+                || Origin::from_token(&f[1]).is_none()
+                || Origin::from_token(&f[2]).is_some()
+                || parse_f32(&f[4]).is_some();
+            if has_explicit_layer {
                 layer = l;
-                i += 1;
+                i = 2;
             }
         }
     }
     if f.len() < i + needed {
         return Err(format!("参数数量 {} 不足", f.len() - 1));
     }
-    let origin = Origin::from_token(&f[i]).unwrap_or(Origin::Centre);
+    let origin = if let Some(o) = Origin::from_token(&f[i]) {
+        o
+    } else if f[i].trim().parse::<i32>().is_ok() {
+        // lazer `LegacyStoryboardDecoder.parseOrigin`: 超范围数字枚举回退为 TopLeft
+        Origin::TopLeft
+    } else {
+        return Err(format!("无效原点 “{}”", f[i]));
+    };
     let path = f[i + 1].clone();
-    let x = parse_f32(&f[i + 2]).unwrap_or(320.0);
-    let y = parse_f32(&f[i + 3]).unwrap_or(240.0);
+    let parse_coord = |raw: &str, axis: &str| -> Result<f32, String> {
+        let v = parse_f32(raw).ok_or_else(|| format!("无效坐标 {axis}=“{raw}”"))?;
+        if !(-MAX_COORDINATE_VALUE..=MAX_COORDINATE_VALUE).contains(&v) {
+            return Err(format!("坐标越界 {axis}={v}"));
+        }
+        Ok(v)
+    };
+    let x = parse_coord(&f[i + 2], "x")?;
+    let y = parse_coord(&f[i + 3], "y")?;
 
     let mut anim = None;
     if is_animation {
-        let frame_count = parse_f32(&f[i + 4]).unwrap_or(1.0).max(1.0) as u32;
-        let mut frame_delay = parse_f32(&f[i + 5]).unwrap_or(0.0).max(0.0);
+        let raw_frames =
+            parse_f32(&f[i + 4]).ok_or_else(|| format!("无效动画帧数 “{}”", f[i + 4]))?;
+        let frame_count = raw_frames.max(0.0) as u32;
+        let raw_delay =
+            parse_f64(&f[i + 5]).ok_or_else(|| format!("无效动画帧间隔 “{}”", f[i + 5]))?;
+        let mut frame_delay = raw_delay.max(0.0);
         // LegacyStoryboardDecoder：v6 以前的帧间隔按 stable 公式换算。
         if version < 6 {
-            let rounded = (0.015 * f64::from(frame_delay)).round_ties_even();
-            frame_delay = (rounded * 1.186 * (1000.0 / 60.0)) as f32;
+            let rounded = (0.015 * frame_delay).round_ties_even();
+            frame_delay = rounded * 1.186 * (1000.0 / 60.0f32 as f64);
         }
         let loop_type = f.get(i + 6).map(|s| LoopType::from_token(s)).unwrap_or(LoopType::LoopForever);
         anim = Some((frame_count, frame_delay, loop_type));
@@ -465,17 +552,21 @@ fn parse_command(line: &str, warnings: &mut Vec<String>) -> Option<Command> {
     }
 
     let num = |i: usize| -> Option<f32> { f.get(i).and_then(|s| parse_f32(s)) };
-    let easing = num(1).map(|v| Easing::from_id(v as i32)).unwrap_or(Easing::LINEAR);
-    let start = num(2).unwrap_or(0.0);
-    let mut end = num(3).unwrap_or(start);
-    // lazer `StoryboardCommand`:endTime < startTime 时钳 endTime = startTime
-    //(零时长命令),不是交换。交换会把 end<start 的笔误变成从 0ms 起的长
-    // 命令:Kuusou Ressha(1128531) sb\8/9.png 的 `F,0,39852,1,0`(结束
-    // 时间漏写、1 是起始值)交换成 [1,39852] 的 0→0 后,其结束值 0 又被
-    // 同通道更晚结束的 F,0,37109,39852,1 覆盖,文字 39.8s 后永久残留。
-    if end < start {
-        end = start;
-    }
+    let easing_tok = f.get(1)?;
+    let easing = if easing_tok.trim().is_empty() {
+        return None;
+    } else {
+        Easing::from_id(parse_f32(easing_tok)? as i32)
+    };
+    let start = parse_f64(f.get(2)?)?;
+    let raw_end = match f.get(3) {
+        Some(s) if !s.trim().is_empty() => parse_f64(s)?,
+        _ => start,
+    };
+    // lazer `LegacyStoryboardDecoder` 先判断原始 startTime == endTime 决定参数命令结束值，
+    // 再由 `StoryboardCommand` 把 endTime < startTime 钳为 startTime（零时长命令，不是交换）。
+    let raw_equal = raw_end == start;
+    let end = raw_end.max(start);
 
     // 数值成对（from/to），缺失一侧时用另一侧补齐
     let pair = |a: Option<f32>, b: Option<f32>| -> Option<(f32, f32)> {
@@ -539,7 +630,7 @@ fn parse_command(line: &str, warnings: &mut Vec<String>) -> Option<Command> {
                     return None;
                 }
             };
-            Effect::Parameter(param)
+            Effect::Parameter { param, end_active: raw_equal }
         }
         _ => return None,
     };
@@ -548,7 +639,11 @@ fn parse_command(line: &str, warnings: &mut Vec<String>) -> Option<Command> {
 }
 
 fn parse_f32(s: &str) -> Option<f32> {
-    s.trim().parse::<f32>().ok()
+    s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_f64(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// 按逗号切分，支持双引号包裹的字段（引号内容不切分、保留逗号）。
@@ -786,8 +881,8 @@ mod tests {
     fn parameters_parse() {
         let sb = parse("Sprite,Centre,\"x.png\",0,0\n P,0,0,100,A\n P,0,0,100,H\n").unwrap();
         let s = sb.elements[0].sprite();
-        assert_eq!(s.commands[0].effect, Effect::Parameter(Parameter::AdditiveBlending));
-        assert_eq!(s.commands[1].effect, Effect::Parameter(Parameter::FlipHorizontal));
+        assert_eq!(s.commands[0].effect, Effect::Parameter { param: Parameter::AdditiveBlending, end_active: false });
+        assert_eq!(s.commands[1].effect, Effect::Parameter { param: Parameter::FlipHorizontal, end_active: false });
     }
 
     #[test]
@@ -826,6 +921,28 @@ mod tests {
         assert_eq!(sb.elements.len(), 1);
         assert_eq!(sb.videos.len(), 1);
         assert_eq!(sb.elements[0].sprite().commands.len(), 1, "视频后的命令不得泄漏给前一个精灵");
+        assert_eq!(sb.videos[0].commands.len(), 1, "视频应捕获其自身命令");
+    }
+
+    #[test]
+    fn image_specified_as_video_is_ignored() {
+        let sb = parse(
+            "Video,0,\"BG.jpg\",0,0\n\
+             Video,0,\"Video.AVI\",0,0\n",
+        )
+        .unwrap();
+        assert_eq!(sb.videos.len(), 1);
+        assert_eq!(sb.videos[0].path, "Video.AVI");
+    }
+
+    #[test]
+    fn video_captures_its_own_commands() {
+        let sb = parse("Video,-5678,\"Video.avi\",0,0\n F,0,1500,1600,0,1\n").unwrap();
+        assert_eq!(sb.videos.len(), 1);
+        assert_eq!(sb.videos[0].start_time, -5678.0);
+        assert_eq!(sb.videos[0].commands.len(), 1);
+        assert_eq!(sb.videos[0].commands[0].start_time, 1500.0);
+        assert_eq!(sb.videos[0].commands[0].end_time, 1600.0);
     }
 
     #[test]
@@ -848,5 +965,123 @@ mod tests {
         let _osu = parse_with_variables("[Variables]\n$x=sb/from_osu.png\n[Events]\n", &mut vars).unwrap();
         let osb = parse_with_variables("[Events]\nSprite,Background,Centre,\"$x\",320,240\n F,0,0,100,1\n", &mut vars).unwrap();
         assert_eq!(osb.elements[0].sprite().path, "sb/from_osu.png");
+    }
+
+    #[test]
+    fn numeric_animation_loop_type_matches_lazer() {
+        let sb = parse(
+            "Animation,Foreground,Centre,\"forever.png\",320,240,4,100,0\n F,0,0,100,1\n\
+             Animation,Foreground,Centre,\"once.png\",320,240,4,100,1\n F,0,0,100,1\n\
+             Animation,Foreground,Centre,\"oob.png\",320,240,4,100,16\n F,0,0,100,1\n\
+             Animation,Foreground,Centre,\"omitted.png\",320,240,4,100\n F,0,0,100,1\n",
+        )
+        .unwrap();
+        let lt = |i: usize| match &sb.elements[i] {
+            Element::Animation(a) => a.loop_type,
+            _ => panic!("expected animation"),
+        };
+        assert_eq!(lt(0), LoopType::LoopForever);
+        assert_eq!(lt(1), LoopType::LoopOnce);
+        assert_eq!(lt(2), LoopType::LoopForever);
+        assert_eq!(lt(3), LoopType::LoopForever);
+    }
+
+    #[test]
+    fn unknown_numeric_origin_does_not_shift_columns() {
+        let sb = parse(
+            "Sprite,Background,10,\"a.png\",120,240\n F,0,0,100,1\n\
+             Sprite,0,10,\"b.png\",150,250\n F,0,0,100,1\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements.len(), 2);
+        let a = sb.elements[0].sprite();
+        assert_eq!((a.layer, a.origin, a.path.as_str(), a.x, a.y), (Layer::Background, Origin::TopLeft, "a.png", 120.0, 240.0));
+        let b = sb.elements[1].sprite();
+        assert_eq!((b.layer, b.origin, b.path.as_str(), b.x, b.y), (Layer::Background, Origin::TopLeft, "b.png", 150.0, 250.0));
+    }
+
+    #[test]
+    fn invalid_coordinates_skip_element() {
+        let sb = parse(
+            "Sprite,Foreground,TopCentre,\"bad.png\",$unresolved,240\n\
+             Sprite,Background,TopCentre,\"oob.png\",200000,240\n\
+             Sprite,Background,TopCentre,\"ok.png\",320,240\n F,0,0,100,1\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements.len(), 1);
+        assert_eq!(sb.elements[0].sprite().path, "ok.png");
+    }
+
+    #[test]
+    fn three_field_bg_break_and_unknown_top_level_flush_sprite() {
+        let sb = parse(
+            "Sprite,Background,Centre,\"a.png\",0,0\n F,0,0,100,1\n\
+             0,0,\"bg.jpg\"\n F,0,200,300,0\n\
+             Sprite,Background,Centre,\"b.png\",0,0\n F,0,0,100,1\n\
+             2,100,200\n F,0,200,300,0\n\
+             Sprite,Background,Centre,\"c.png\",0,0\n F,0,0,100,1\n\
+             UnknownEvent,1,2\n F,0,200,300,0\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements.len(), 4);
+        assert_eq!(sb.elements[0].sprite().commands.len(), 1);
+        assert!(sb.elements[1].sprite().always_visible);
+        assert_eq!(sb.elements[1].sprite().path, "bg.jpg");
+        assert_eq!(sb.elements[2].sprite().commands.len(), 1);
+        assert_eq!(sb.elements[3].sprite().commands.len(), 1);
+    }
+
+    #[test]
+    fn failed_depth1_line_closes_open_loop_group() {
+        let sb = parse(
+            "Sprite,Background,Centre,\"a.png\",0,0\n \
+             L,0,2\n  \
+             F,0,0,100,0,1\n \
+             INVALID,0,100,200,1\n  \
+             F,0,200,300,1,0\n",
+        )
+        .unwrap();
+        let s = sb.elements[0].sprite();
+        assert_eq!(s.loops.len(), 1);
+        assert_eq!(s.loops[0].commands.len(), 1, "无效 depth==1 行必须关闭先前 L 组");
+        assert_eq!(s.commands.len(), 1, "后续 depth>=2 命令应回到顶层");
+    }
+
+    #[test]
+    fn variables_trim_trailing_whitespace() {
+        let sb = parse(
+            "[Variables]\n$name=sb/a.png   \n[Events]\n\
+             Sprite,Background,Centre,\"$name\",320,240\n F,0,0,100,1\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements[0].sprite().path, "sb/a.png");
+    }
+
+    #[test]
+    fn sample_named_layer_parses_to_legacy_id() {
+        let sb = parse("Sample,1000,Foreground,\"hit.wav\",80\n").unwrap();
+        assert_eq!(sb.samples.len(), 1);
+        assert_eq!(sb.samples[0].layer, 3);
+        assert_eq!(sb.samples[0].volume, 80.0);
+    }
+
+    #[test]
+    fn invalid_command_times_are_skipped() {
+        let sb = parse(
+            "Sprite,Background,Centre,\"a.png\",0,0\n \
+             F,0,abc,100,0,1\n \
+             F,0,100,xyz,0,1\n \
+             F,0,100,200,0,1\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements[0].sprite().commands.len(), 1);
+        assert_eq!(sb.elements[0].sprite().commands[0].start_time, 100.0);
+    }
+
+    #[test]
+    fn animation_zero_frame_count_preserved() {
+        let sb = parse("Animation,Background,Centre,\"a.png\",0,0,0,100,LoopForever\n F,0,0,100,1\n").unwrap();
+        let Element::Animation(a) = &sb.elements[0] else { panic!("expected animation") };
+        assert_eq!(a.frame_count, 0);
     }
 }

@@ -11,7 +11,7 @@ fn main() {
         if e.path.to_lowercase().contains("white") {
             println!("== {} (start {} end {})", e.path, e.start, e.end);
             for t in (160000..=162000).step_by(50) {
-                if let Some(st) = e.state_at(t as f32) {
+                if let Some(st) = e.state_at(t as f64) {
                     println!("t={t} alpha={:.4} additive={}", st.alpha, st.additive);
                 }
             }

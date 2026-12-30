@@ -3,7 +3,7 @@ use osu_parse::storyboard::{loader, timeline, model::Layer};
 
 fn main() {
     let path = std::env::args().nth(1).expect("map path");
-    let ms: f32 = std::env::args().nth(2).expect("ms").parse().unwrap();
+    let ms: f64 = std::env::args().nth(2).expect("ms").parse().unwrap();
     let only: Option<usize> = std::env::args().nth(3).and_then(|s| s.parse().ok());
     let mut loaded = loader::load_beatmap(std::path::Path::new(&path), false).unwrap();
     let raw_snapshot = loaded.story.elements.clone();

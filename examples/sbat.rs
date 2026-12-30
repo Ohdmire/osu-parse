@@ -10,7 +10,7 @@ fn main() {
     let compiled = timeline::CompiledStoryboard::compile(sb);
     eprintln!("compiled elements={} total_commands={}", compiled.elements.len(), compiled.total_commands);
     for ms in std::env::args().skip(2) {
-        let t: f32 = ms.parse().expect("ms");
+        let t: f64 = ms.parse().expect("ms");
         println!("--- t={t}ms ---");
         let mut n = 0;
         for (idx, el) in compiled.elements.iter().enumerate() {

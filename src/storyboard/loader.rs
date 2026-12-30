@@ -68,7 +68,8 @@ pub fn load_beatmap(map_path: &Path, strip_background: bool) -> Option<LoadedSto
 /// 返回 `None`。`osb_text` 为 `None` 时只用 `.osu` 自身的 Events。
 pub fn load_from_texts(osu_text: &str, osb_text: Option<&str>, strip_background: bool) -> Option<Storyboard> {
     let mut variables = Vec::new();
-    let mut story = parser::parse_with_variables(osu_text, &mut variables).ok()?;
+    let mut version: i32 = 14;
+    let mut story = parser::parse_with_state(osu_text, &mut variables, &mut version).ok()?;
 
     if let Some(text) = osb_text {
         // 稳定版中谱面背景图由 .osb 接管:编辑器把背景写成 .osb 首个精灵并用
@@ -76,7 +77,7 @@ pub fn load_from_texts(osu_text: &str, osb_text: Option<&str>, strip_background:
         if strip_background {
             story.elements.retain(|e| !e.sprite().always_visible);
         }
-        if let Ok(shared_story) = parser::parse_with_variables(text, &mut variables) {
+        if let Ok(shared_story) = parser::parse_with_state(text, &mut variables, &mut version) {
             story.elements.extend(shared_story.elements);
             story.videos.extend(shared_story.videos);
             story.samples.extend(shared_story.samples);
@@ -212,5 +213,17 @@ mod tests {
         let loaded = load_beatmap(&osu_path, true).unwrap();
         assert_eq!(loaded.story.elements[0].sprite().path, "right.png");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn osu_format_version_propagates_to_shared_osb_animations() {
+        let osu = "osu file format v5\n[General]\nAudioFilename: a.mp3\n[Events]\n";
+        let osb = "[Events]\nAnimation,Background,Centre,\"a.png\",320,240,4,100,LoopForever\n F,0,0,1000,1\n";
+        let story = load_from_texts(osu, Some(osb), false).unwrap();
+        let crate::storyboard::model::Element::Animation(a) = &story.elements[0] else {
+            panic!("expected animation");
+        };
+        let expected = (0.015f64 * 100.0).round_ties_even() * 1.186 * (1000.0 / 60.0f32 as f64);
+        assert!((a.frame_delay - expected).abs() < 1e-6, "got {}, expected {expected}", a.frame_delay);
     }
 }

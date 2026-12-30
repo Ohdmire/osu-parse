@@ -9,7 +9,7 @@
 //! - 公式 `osu.Framework/Graphics/Transforms/DefaultEasingFunction.cs`,
 //!   含 expo/elastic 的端点偏移修正(t=0/1 精确落在 0/1)。
 
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Easing(pub i32);
@@ -27,7 +27,7 @@ impl Easing {
     }
 
     /// 输入 clamp 到 [0,1],输出为插值进度。
-    pub fn apply(self, time: f32) -> f32 {
+    pub fn apply(self, time: f64) -> f64 {
         let t = time.clamp(0.0, 1.0);
         match self.0 {
             0 => t,
@@ -89,21 +89,21 @@ impl Easing {
             17 => 0.5 - 0.5 * (PI * t).cos(), // InOutSine
             18 => {
                 // InExpo(端点修正)
-                let off = 2.0f32.powf(-10.0);
-                2.0f32.powf(10.0 * (t - 1.0)) + off * (t - 1.0)
+                let off = 2.0f64.powf(-10.0);
+                2.0f64.powf(10.0 * (t - 1.0)) + off * (t - 1.0)
             }
             19 => {
                 // OutExpo(端点修正)
-                let off = 2.0f32.powf(-10.0);
-                -2.0f32.powf(-10.0 * t) + 1.0 + off * t
+                let off = 2.0f64.powf(-10.0);
+                -2.0f64.powf(-10.0 * t) + 1.0 + off * t
             }
             20 => {
                 // InOutExpo(端点修正)
-                let off = 2.0f32.powf(-10.0);
+                let off = 2.0f64.powf(-10.0);
                 if t < 0.5 {
-                    0.5 * (2.0f32.powf(20.0 * t - 10.0) + off * (2.0 * t - 1.0))
+                    0.5 * (2.0f64.powf(20.0 * t - 10.0) + off * (2.0 * t - 1.0))
                 } else {
-                    1.0 - 0.5 * (2.0f32.powf(-20.0 * t + 10.0) + off * (-2.0 * t + 1.0))
+                    1.0 - 0.5 * (2.0f64.powf(-20.0 * t + 10.0) + off * (-2.0 * t + 1.0))
                 }
             }
             21 => 1.0 - (1.0 - t * t).sqrt(), // InCirc
@@ -124,38 +124,38 @@ impl Easing {
             24 => {
                 // InElastic(framework 公式,带端点修正)
                 let (c, c2) = (2.0 * PI / 0.3, 0.3 / 4.0);
-                let off = 2.0f32.powf(-11.0);
-                -2.0f32.powf(-10.0 + 10.0 * t) * ((1.0 - c2 - t) * c).sin() + off * (1.0 - t)
+                let off = 2.0f64.powf(-11.0);
+                -2.0f64.powf(-10.0 + 10.0 * t) * ((1.0 - c2 - t) * c).sin() + off * (1.0 - t)
             }
             25 => {
                 // OutElastic(framework 公式,带端点修正)
                 let (c, c2) = (2.0 * PI / 0.3, 0.3 / 4.0);
-                let off = 2.0f32.powf(-11.0);
-                2.0f32.powf(-10.0 * t) * ((t - c2) * c).sin() + 1.0 - off * t
+                let off = 2.0f64.powf(-11.0);
+                2.0f64.powf(-10.0 * t) * ((t - c2) * c).sin() + 1.0 - off * t
             }
             26 => {
                 // OutElasticHalf
                 let (c, c2) = (2.0 * PI / 0.3, 0.3 / 4.0);
-                let off = 2.0f32.powf(-10.0) * ((0.5 - c2) * c).sin();
-                2.0f32.powf(-10.0 * t) * ((0.5 * t - c2) * c).sin() + 1.0 - off * t
+                let off = 2.0f64.powf(-10.0) * ((0.5 - c2) * c).sin();
+                2.0f64.powf(-10.0 * t) * ((0.5 * t - c2) * c).sin() + 1.0 - off * t
             }
             27 => {
                 // OutElasticQuarter
                 let (c, c2) = (2.0 * PI / 0.3, 0.3 / 4.0);
-                let off = 2.0f32.powf(-10.0) * ((0.25 - c2) * c).sin();
-                2.0f32.powf(-10.0 * t) * ((0.25 * t - c2) * c).sin() + 1.0 - off * t
+                let off = 2.0f64.powf(-10.0) * ((0.25 - c2) * c).sin();
+                2.0f64.powf(-10.0 * t) * ((0.25 * t - c2) * c).sin() + 1.0 - off * t
             }
             28 => {
                 // InOutElastic(framework 专用公式)
                 let (c, c2) = (2.0 * PI / 0.3, 0.3 / 4.0);
-                let off = 2.0f32.powf(-10.0) * ((1.0 - c2 * 1.5) * c / 1.5).sin();
+                let off = 2.0f64.powf(-10.0) * ((1.0 - c2 * 1.5) * c / 1.5).sin();
                 let u = t * 2.0;
                 if u < 1.0 {
-                    -0.5 * (2.0f32.powf(-10.0 + 10.0 * u) * ((1.0 - c2 * 1.5 - u) * c / 1.5).sin()
+                    -0.5 * (2.0f64.powf(-10.0 + 10.0 * u) * ((1.0 - c2 * 1.5 - u) * c / 1.5).sin()
                         - off * (1.0 - u))
                 } else {
                     let v = u - 1.0;
-                    0.5 * (2.0f32.powf(-10.0 * v) * ((v - c2 * 1.5) * c / 1.5).sin() - off * v)
+                    0.5 * (2.0f64.powf(-10.0 * v) * ((v - c2 * 1.5) * c / 1.5).sin() - off * v)
                         + 1.0
                 }
             }
@@ -172,7 +172,7 @@ impl Easing {
             }
             31 => {
                 // InOutBack(back_const2 = back_const * 1.525)
-                let bc2 = 1.70158f32 * 1.525;
+                let bc2 = 1.70158f64 * 1.525;
                 let u = t * 2.0;
                 if u < 1.0 {
                     0.5 * u * u * ((bc2 + 1.0) * u - bc2)
@@ -206,7 +206,7 @@ impl Easing {
 }
 
 /// framework `OutBounce` 分段(常量 7.5625 / 1/2.75)。
-fn bounce_out(t: f32) -> f32 {
+fn bounce_out(t: f64) -> f64 {
     let bc = 1.0 / 2.75;
     if t < bc {
         7.5625 * t * t

@@ -37,6 +37,17 @@ impl Layer {
             Layer::Overlay => "Overlay",
         }
     }
+
+    pub fn legacy_id(self) -> i32 {
+        match self {
+            Layer::Background => 0,
+            Layer::Fail => 1,
+            Layer::Pass => 2,
+            Layer::Foreground => 3,
+            Layer::Overlay => 4,
+            Layer::Video => 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +143,7 @@ pub enum LoopType {
 impl LoopType {
     pub fn from_token(tok: &str) -> LoopType {
         match tok.trim().to_ascii_lowercase().as_str() {
-            "looponce" => LoopType::LoopOnce,
+            "looponce" | "1" => LoopType::LoopOnce,
             _ => LoopType::LoopForever,
         }
     }
@@ -156,15 +167,15 @@ pub enum Effect {
     VecScale { from: [f32; 2], to: [f32; 2] },
     Rotate { from: f32, to: f32 }, // 弧度
     Colour { from: [f32; 3], to: [f32; 3] },
-    Parameter(Parameter),
+    Parameter { param: Parameter, end_active: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Command {
     pub easing: Easing,
     pub effect: Effect,
-    pub start_time: f32,
-    pub end_time: f32,
+    pub start_time: f64,
+    pub end_time: f64,
 }
 
 impl Command {
@@ -227,9 +238,9 @@ impl Command {
             _ => None,
         }
     }
-    pub fn parameter(&self) -> Option<Parameter> {
+    pub fn parameter(&self) -> Option<(Parameter, bool)> {
         match self.effect {
-            Effect::Parameter(p) => Some(p),
+            Effect::Parameter { param, end_active } => Some((param, end_active)),
             _ => None,
         }
     }
@@ -242,7 +253,7 @@ impl Command {
 /// single playback")。
 #[derive(Debug, Clone)]
 pub struct CommandLoop {
-    pub start_time: f32,
+    pub start_time: f64,
     /// 循环体播放次数,恒 ≥ 1。
     pub total_iterations: u32,
     pub commands: Vec<Command>,
@@ -254,8 +265,8 @@ pub struct CommandLoop {
 #[derive(Debug, Clone)]
 pub struct CommandTrigger {
     pub trigger_name: String,
-    pub start_time: f32,
-    pub end_time: f32,
+    pub start_time: f64,
+    pub end_time: f64,
     pub group_number: i32,
     pub commands: Vec<Command>,
 }
@@ -278,7 +289,7 @@ pub struct Sprite {
 pub struct Animation {
     pub base: Sprite,
     pub frame_count: u32,
-    pub frame_delay: f32,
+    pub frame_delay: f64,
     pub loop_type: LoopType,
 }
 
@@ -297,18 +308,20 @@ impl Element {
     }
 }
 
-/// 视频/音频元素只解析、不渲染。
+/// 视频元素（对齐 lazer `StoryboardVideo : StoryboardSprite`，支持附带变换命令/循环/触发器）。
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // 信息保留给 --list / 未来按需使用
 pub struct Video {
-    pub start_time: f32,
+    pub start_time: f64,
     pub path: String,
+    pub commands: Vec<Command>,
+    pub loops: Vec<CommandLoop>,
+    pub triggers: Vec<CommandTrigger>,
 }
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // 信息保留给 --list / 未来按需使用
 pub struct Sample {
-    pub time: f32,
+    pub time: f64,
     pub layer: i32,
     pub path: String,
     /// 音量百分比(lazer:第 5 参,缺省 100)。
