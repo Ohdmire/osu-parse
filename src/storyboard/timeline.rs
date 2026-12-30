@@ -422,9 +422,70 @@ impl CompiledElement {
     }
 }
 
+/// 编译后的视频元素（对齐 lazer `StoryboardVideo` / `DrawableStoryboardVideo`）。
+pub struct CompiledVideo {
+    pub start_time: f64,
+    pub path: String,
+    /// 对齐 lazer `DrawableStoryboardVideo`: `!video.Commands.Scale.Any()`
+    /// 决定相对铺满视口（`false`）还是按视频原始像素尺寸乘缩放（`true`）。
+    pub has_scale_command: bool,
+    pub element: CompiledElement,
+}
+
+impl CompiledVideo {
+    pub fn apply_triggers(&mut self, events: &[TriggerEvent]) {
+        self.element.apply_triggers(events);
+    }
+
+    /// 求值视频在时刻 `t` 的状态。非 alpha 通道按 `element` 正常求值；
+    /// alpha 对齐 lazer `DrawableStoryboardVideo`：`Alpha = 0` → `ApplyTransforms`
+    /// → `LoadComplete` 在 `start_time` 处覆盖 `FadeIn(500)`、并在
+    /// `start_time + video_duration_ms - 500` 处覆盖 `FadeOut(500)`。
+    /// `DrawableVideo` 不执行精灵的 `Alpha > 1 -> Alpha %= 1` 闪烁取模。
+    pub fn state_at(&self, t: f64, video_duration_ms: f64) -> Option<SpriteState> {
+        let mut st = self.element.state_at(t)?;
+        let alpha = if t < self.start_time {
+            sample_f32(&self.element.ch.alpha, t, self.element.initial.alpha, |c| c.alpha())
+        } else if video_duration_ms > 0.0 && t >= self.start_time + video_duration_ms {
+            0.0
+        } else {
+            let pre_alpha_at_start = sample_f32_until(
+                &self.element.ch.alpha,
+                self.start_time,
+                self.element.initial.alpha,
+                self.start_time,
+                |c| c.alpha(),
+            );
+            let fade_in = |u: f64| {
+                let p = ((u - self.start_time) / 500.0).clamp(0.0, 1.0) as f32;
+                pre_alpha_at_start + (1.0 - pre_alpha_at_start) * p
+            };
+            let mut a = fade_in(t);
+            if video_duration_ms > 0.0 {
+                let end = self.start_time + video_duration_ms;
+                let fade_out_start = end - 500.0;
+                if t >= fade_out_start {
+                    let base = if fade_out_start < self.start_time + 500.0 {
+                        fade_in(fade_out_start.max(self.start_time))
+                    } else {
+                        1.0
+                    };
+                    let p_out = ((end - t) / 500.0).clamp(0.0, 1.0) as f32;
+                    a = base * p_out;
+                }
+            }
+            a
+        };
+        st.alpha = alpha;
+        Some(st)
+    }
+}
+
 pub struct CompiledStoryboard {
     /// 按层序（Background→Fail/Pass→Foreground→Overlay）稳定排序后的元素。
     pub elements: Vec<CompiledElement>,
+    /// 编译后的视频元素（含变换命令/循环/触发器）。
+    pub compiled_videos: Vec<CompiledVideo>,
     /// 最后一条命令的结束时间（毫秒）。
     pub duration: f64,
     pub total_commands: usize,
@@ -435,6 +496,155 @@ pub struct CompiledStoryboard {
     pub widescreen: bool,
     /// `[General] UseSkinSprites: 1`。渲染器仅在此为 true 时优先查当前皮肤贴图。
     pub use_skin_sprites: bool,
+}
+
+fn compile_command_lists(
+    commands: &[Command],
+    loops: &[CommandLoop],
+    triggers: &[CommandTrigger],
+    start_pos: [f32; 2],
+    default_alpha: f32,
+) -> (Channels, InitialValues, f64, f64, u64, usize, usize, Vec<CompiledTrigger>, usize) {
+    #[derive(Clone, Copy)]
+    enum EntryKind {
+        TopLevel { cmd: Command },
+        Loop { cmd: Command, loop_start: f64, iter_dur: f64, total_iterations: u32 },
+    }
+    struct PendingEntry {
+        first_start: f64,
+        kind: EntryKind,
+    }
+
+    let mut ch = Channels::default();
+    let mut pending_ch = PendingChannels::default();
+    let mut earliest = f64::MAX;
+    let mut display_end = f64::MIN;
+    let mut pending: Vec<PendingEntry> = Vec::new();
+    let mut loop_iterations = 0usize;
+
+    let mut top_cmds: Vec<Command> = commands.iter().map(|c| normalize_range(*c)).collect();
+    top_cmds.sort_by(|a, b| {
+        a.start_time
+            .total_cmp(&b.start_time)
+            .then_with(|| a.end_time.total_cmp(&b.end_time))
+    });
+    for c in top_cmds {
+        earliest = earliest.min(c.start_time);
+        display_end = display_end.max(c.end_time);
+        pending.push(PendingEntry {
+            first_start: c.start_time,
+            kind: EntryKind::TopLevel { cmd: c },
+        });
+    }
+
+    for l in loops {
+        if l.commands.is_empty() {
+            continue;
+        }
+        let mut l_cmds: Vec<Command> = l.commands.iter().map(|c| normalize_range(*c)).collect();
+        let min_start = l_cmds.iter().map(|c| c.start_time).fold(f64::MAX, f64::min);
+        let max_end = l_cmds.iter().map(|c| c.end_time).fold(f64::MIN, f64::max);
+        let iter_dur = (max_end - min_start).max(0.0);
+        // lazer `StoryboardLoopingGroup.StartTime` = LoopStartTime + min_rel_start
+        earliest = earliest.min(l.start_time + min_start);
+        // lazer `StoryboardSprite.EndTimeForDisplay`
+        let loop_end = if iter_dur == 0.0 {
+            l.start_time + max_end
+        } else {
+            l.start_time + min_start + iter_dur * l.total_iterations as f64
+        };
+        display_end = display_end.max(loop_end);
+
+        l_cmds.sort_by(|a, b| {
+            a.start_time
+                .total_cmp(&b.start_time)
+                .then_with(|| a.end_time.total_cmp(&b.end_time))
+        });
+        for c in l_cmds {
+            pending.push(PendingEntry {
+                first_start: l.start_time + c.start_time,
+                kind: EntryKind::Loop {
+                    cmd: c,
+                    loop_start: l.start_time,
+                    iter_dur,
+                    total_iterations: l.total_iterations,
+                },
+            });
+        }
+        loop_iterations += if iter_dur == 0.0 {
+            1
+        } else {
+            l.total_iterations as usize
+        };
+    }
+
+    // 对齐 lazer `StoryboardSprite.ApplyTransforms`：
+    // `Commands.AllCommands.Concat(LoopingGroups.SelectMany(l => l.AllCommands)).OrderBy(c => c.StartTime)`
+    pending.sort_by(|a, b| a.first_start.total_cmp(&b.first_start));
+
+    let next_order_id = pending.len() as u64;
+    for (idx, entry) in pending.into_iter().enumerate() {
+        let order_id = (idx + 1) as u64;
+        match entry.kind {
+            EntryKind::TopLevel { cmd } => {
+                pending_ch.push(cmd, order_id, 0, 0.0);
+            }
+            EntryKind::Loop { cmd, loop_start, iter_dur, total_iterations } => {
+                // lazer `StoryboardLoopingGroup.ApplyTransforms`:
+                // Duration == 0 时不循环，只执行一次。
+                let remaining_repeats = if iter_dur == 0.0 {
+                    0
+                } else {
+                    total_iterations.saturating_sub(1)
+                };
+                let mut first = cmd;
+                first.start_time += loop_start;
+                first.end_time += loop_start;
+                if first.end_time < first.start_time {
+                    first.end_time = first.start_time;
+                }
+                pending_ch.push(first, order_id, remaining_repeats, iter_dur);
+            }
+        }
+    }
+
+    let trigger_count = triggers.iter().map(|t| t.commands.len()).sum::<usize>();
+    let compiled_triggers = triggers
+        .iter()
+        .map(|t| CompiledTrigger {
+            name: t.trigger_name.clone(),
+            start: t.start_time,
+            end: t.end_time,
+            commands: t.commands.clone(),
+        })
+        .collect();
+
+    let count = pending_ch.expand_into(&mut ch);
+    ch.finish();
+
+    let initial = InitialValues {
+        alpha: initial(&ch.alpha, |c| c.alpha(), default_alpha),
+        x: initial(&ch.pos_x, |c| c.x(), start_pos[0]),
+        y: initial(&ch.pos_y, |c| c.y(), start_pos[1]),
+        scale: initial(&ch.scale, |c| c.uniform_scale(), 1.0),
+        vec_scale: initial_vec2(&ch.vec_scale, |c| c.vector_scale(), [1.0, 1.0]),
+        rotation: initial(&ch.rotation, |c| c.rotation(), 0.0),
+        colour: initial_colour(&ch.colour),
+        flip_h: ch
+            .flip_h
+            .first()
+            .is_some_and(|tc| tc.cmd.end_time <= tc.cmd.start_time && tc.cmd.parameter().is_some()),
+        flip_v: ch
+            .flip_v
+            .first()
+            .is_some_and(|tc| tc.cmd.end_time <= tc.cmd.start_time && tc.cmd.parameter().is_some()),
+        additive: ch
+            .additive
+            .first()
+            .is_some_and(|tc| tc.cmd.end_time <= tc.cmd.start_time && tc.cmd.parameter().is_some()),
+    };
+
+    (ch, initial, earliest, display_end, next_order_id, count, loop_iterations, compiled_triggers, trigger_count)
 }
 
 impl CompiledStoryboard {
@@ -455,136 +665,22 @@ impl CompiledStoryboard {
         let mut duration = 0.0f64;
         let video_count = sb.videos.len();
 
-        #[derive(Clone, Copy)]
-        enum EntryKind {
-            TopLevel { cmd: Command },
-            Loop { cmd: Command, loop_start: f64, iter_dur: f64, total_iterations: u32 },
-        }
-        struct PendingEntry {
-            first_start: f64,
-            kind: EntryKind,
-        }
-
         for element in sb.elements {
             let sprite = element.sprite();
             if sprite.always_visible && bg_layer_paths.contains(&norm_path(&sprite.path)) {
                 continue;
             }
 
-            let mut ch = Channels::default();
-            let mut pending_ch = PendingChannels::default();
-            let mut earliest = f64::MAX;
-            let mut display_end = f64::MIN;
-            let mut pending: Vec<PendingEntry> = Vec::new();
+            let (ch, initial, earliest, display_end, next_order_id, count, el_iters, triggers, trigger_count) =
+                compile_command_lists(
+                    &sprite.commands,
+                    &sprite.loops,
+                    &sprite.triggers,
+                    [sprite.x, sprite.y],
+                    1.0,
+                );
+            loop_iterations += el_iters;
 
-            let mut top_cmds: Vec<Command> = sprite
-                .commands
-                .iter()
-                .map(|c| normalize_range(*c))
-                .collect();
-            top_cmds.sort_by(|a, b| {
-                a.start_time
-                    .total_cmp(&b.start_time)
-                    .then_with(|| a.end_time.total_cmp(&b.end_time))
-            });
-            for c in top_cmds {
-                earliest = earliest.min(c.start_time);
-                display_end = display_end.max(c.end_time);
-                pending.push(PendingEntry {
-                    first_start: c.start_time,
-                    kind: EntryKind::TopLevel { cmd: c },
-                });
-            }
-
-            for l in &sprite.loops {
-                if l.commands.is_empty() {
-                    continue;
-                }
-                let mut l_cmds: Vec<Command> = l
-                    .commands
-                    .iter()
-                    .map(|c| normalize_range(*c))
-                    .collect();
-                let min_start = l_cmds.iter().map(|c| c.start_time).fold(f64::MAX, f64::min);
-                let max_end = l_cmds.iter().map(|c| c.end_time).fold(f64::MIN, f64::max);
-                let iter_dur = (max_end - min_start).max(0.0);
-                // lazer `StoryboardLoopingGroup.StartTime` = LoopStartTime + min_rel_start
-                earliest = earliest.min(l.start_time + min_start);
-                // lazer `StoryboardSprite.EndTimeForDisplay`
-                let loop_end = if iter_dur == 0.0 {
-                    l.start_time + max_end
-                } else {
-                    l.start_time + min_start + iter_dur * l.total_iterations as f64
-                };
-                display_end = display_end.max(loop_end);
-
-                l_cmds.sort_by(|a, b| {
-                    a.start_time
-                        .total_cmp(&b.start_time)
-                        .then_with(|| a.end_time.total_cmp(&b.end_time))
-                });
-                for c in l_cmds {
-                    pending.push(PendingEntry {
-                        first_start: l.start_time + c.start_time,
-                        kind: EntryKind::Loop {
-                            cmd: c,
-                            loop_start: l.start_time,
-                            iter_dur,
-                            total_iterations: l.total_iterations,
-                        },
-                    });
-                }
-                loop_iterations += if iter_dur == 0.0 {
-                    1
-                } else {
-                    l.total_iterations as usize
-                };
-            }
-
-            // 对齐 lazer `StoryboardSprite.ApplyTransforms`：
-            // `Commands.AllCommands.Concat(LoopingGroups.SelectMany(l => l.AllCommands)).OrderBy(c => c.StartTime)`
-            pending.sort_by(|a, b| a.first_start.total_cmp(&b.first_start));
-
-            let next_order_id = pending.len() as u64;
-            for (idx, entry) in pending.into_iter().enumerate() {
-                let order_id = (idx + 1) as u64;
-                match entry.kind {
-                    EntryKind::TopLevel { cmd } => {
-                        pending_ch.push(cmd, order_id, 0, 0.0);
-                    }
-                    EntryKind::Loop { cmd, loop_start, iter_dur, total_iterations } => {
-                        // lazer `StoryboardLoopingGroup.ApplyTransforms`:
-                        // Duration == 0 时不循环，只执行一次。
-                        let remaining_repeats = if iter_dur == 0.0 {
-                            0
-                        } else {
-                            total_iterations.saturating_sub(1)
-                        };
-                        let mut first = cmd;
-                        first.start_time += loop_start;
-                        first.end_time += loop_start;
-                        if first.end_time < first.start_time {
-                            first.end_time = first.start_time;
-                        }
-                        pending_ch.push(first, order_id, remaining_repeats, iter_dur);
-                    }
-                }
-            }
-
-            let trigger_count = sprite.triggers.iter().map(|t| t.commands.len()).sum::<usize>();
-            let triggers = sprite
-                .triggers
-                .iter()
-                .map(|t| CompiledTrigger {
-                    name: t.trigger_name.clone(),
-                    start: t.start_time,
-                    end: t.end_time,
-                    commands: t.commands.clone(),
-                })
-                .collect();
-
-            let count = pending_ch.expand_into(&mut ch);
-            ch.finish();
             let mut start = f64::MAX;
             let mut end = display_end;
             let all: [&[TimedCommand]; 10] = [
@@ -628,28 +724,6 @@ impl CompiledStoryboard {
             }
             total_commands += count;
 
-            let initial = InitialValues {
-                alpha: initial(&ch.alpha, |c| c.alpha(), 1.0),
-                x: initial(&ch.pos_x, |c| c.x(), sprite.x),
-                y: initial(&ch.pos_y, |c| c.y(), sprite.y),
-                scale: initial(&ch.scale, |c| c.uniform_scale(), 1.0),
-                vec_scale: initial_vec2(&ch.vec_scale, |c| c.vector_scale(), [1.0, 1.0]),
-                rotation: initial(&ch.rotation, |c| c.rotation(), 0.0),
-                colour: initial_colour(&ch.colour),
-                flip_h: ch
-                    .flip_h
-                    .first()
-                    .is_some_and(|tc| tc.cmd.end_time <= tc.cmd.start_time && tc.cmd.parameter().is_some()),
-                flip_v: ch
-                    .flip_v
-                    .first()
-                    .is_some_and(|tc| tc.cmd.end_time <= tc.cmd.start_time && tc.cmd.parameter().is_some()),
-                additive: ch
-                    .additive
-                    .first()
-                    .is_some_and(|tc| tc.cmd.end_time <= tc.cmd.start_time && tc.cmd.parameter().is_some()),
-            };
-
             let animation = match &element {
                 Element::Animation(a) => Some(AnimationInfo {
                     frame_count: a.frame_count,
@@ -677,12 +751,50 @@ impl CompiledStoryboard {
             });
         }
 
+        let mut compiled_videos = Vec::with_capacity(sb.videos.len());
+        for v in sb.videos {
+            let has_scale_command = v
+                .commands
+                .iter()
+                .any(|c| matches!(c.effect, Effect::Scale { .. }));
+            let (ch, initial, earliest, display_end, next_order_id, count, v_iters, triggers, trigger_count) =
+                compile_command_lists(&v.commands, &v.loops, &v.triggers, [0.0, 0.0], 0.0);
+            loop_iterations += v_iters;
+            total_commands += count;
+            if display_end.is_finite() {
+                duration = duration.max(display_end);
+            }
+            let element = CompiledElement {
+                layer: Layer::Video,
+                origin: Origin::Centre,
+                path: v.path.clone(),
+                start_pos: [0.0, 0.0],
+                animation: None,
+                always_visible: true,
+                start: f64::NEG_INFINITY,
+                end: f64::INFINITY,
+                earliest,
+                trigger_count,
+                triggers,
+                next_order_id,
+                initial,
+                ch,
+            };
+            compiled_videos.push(CompiledVideo {
+                start_time: v.start_time,
+                path: v.path,
+                has_scale_command,
+                element,
+            });
+        }
+
         // 稳定排序：层内保持文件顺序，层间按渲染顺序
         elements.sort_by_key(|e| e.layer as u8);
 
         let only_videos = elements.iter().all(|e| e.always_visible) && video_count > 0;
         CompiledStoryboard {
             elements,
+            compiled_videos,
             duration,
             total_commands,
             loop_iterations,
@@ -767,10 +879,20 @@ fn sample_f32(
     default: f32,
     pick: impl Fn(&Command) -> Option<(f32, f32)>,
 ) -> f32 {
+    sample_f32_until(cmds, t, default, f64::INFINITY, pick)
+}
+
+fn sample_f32_until(
+    cmds: &[TimedCommand],
+    t: f64,
+    default: f32,
+    max_start: f64,
+    pick: impl Fn(&Command) -> Option<(f32, f32)>,
+) -> f32 {
     let mut value = default;
     for tc in cmds {
         let c = &tc.cmd;
-        if c.start_time > t {
+        if c.start_time > t || c.start_time > max_start {
             break;
         }
         let Some((from, to)) = pick(c) else { continue };
@@ -1452,5 +1574,62 @@ mod tests {
         let e = &cs.elements[0];
         let mid = e.state_at(10_000_000.5).unwrap().alpha;
         assert!((mid - 0.5).abs() < 1e-6, "f64 时间戳中点应精确为 0.5: {mid}");
+    }
+
+    #[test]
+    fn compiled_video_default_fade_in_and_out() {
+        let cs = compile_one("Video,1000,\"v.mp4\"\n");
+        assert_eq!(cs.compiled_videos.len(), 1);
+        let cv = &cs.compiled_videos[0];
+        assert!(!cv.has_scale_command);
+        assert!((cv.state_at(500.0, 5000.0).unwrap().alpha - 0.0).abs() < 1e-6);
+        assert!((cv.state_at(1250.0, 5000.0).unwrap().alpha - 0.5).abs() < 1e-4);
+        assert!((cv.state_at(3000.0, 5000.0).unwrap().alpha - 1.0).abs() < 1e-6);
+        assert!((cv.state_at(5750.0, 5000.0).unwrap().alpha - 0.5).abs() < 1e-4);
+        assert!((cv.state_at(6000.0, 5000.0).unwrap().alpha - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compiled_video_transforms_scale_move_rotate_colour_flip_and_additive() {
+        let cs = compile_one(
+            "Video,1000,\"v.mp4\"\n \
+             S,0,1000,2000,1,2\n \
+             V,0,1000,2000,0.5,1.5,0.5,1.5\n \
+             M,0,1000,2000,10,20,30,40\n \
+             R,0,1000,2000,0,1\n \
+             C,0,1000,2000,255,0,0,255,0,0\n \
+             P,0,1000,2000,A\n \
+             P,0,1000,2000,H\n \
+             L,1000,2\n  \
+             MY,0,0,500,10,30\n",
+        );
+        let cv = &cs.compiled_videos[0];
+        assert!(cv.has_scale_command);
+        let st = cv.state_at(1500.0, 5000.0).unwrap();
+        assert!((st.scale - 1.5).abs() < 1e-4);
+        assert!((st.vec_scale_x - 0.5).abs() < 1e-4);
+        assert!((st.vec_scale_y - 1.5).abs() < 1e-4);
+        assert!((st.x - 20.0).abs() < 1e-4);
+        // L,1000,2 的 MY (0..500, 10->30) 在 t=1000 与 M 同刻但后入流，order_id 更大 -> 覆盖 y；
+        // t=1500 正好处于第 2 轮起点 (y=10)，t=1750 处于第 2 轮中点 (y=20)
+        assert!((st.y - 10.0).abs() < 1e-4);
+        assert!((cv.state_at(1750.0, 5000.0).unwrap().y - 20.0).abs() < 1e-4);
+        assert!((st.rotation - 0.5).abs() < 1e-4);
+        assert!((st.colour[0] - 1.0).abs() < 1e-4 && st.colour[1].abs() < 1e-4);
+        assert!(st.additive && st.flip_h);
+    }
+
+    #[test]
+    fn compiled_video_without_scale_keeps_relative_mode() {
+        let cs = compile_one(
+            "Video,0,\"v.mp4\"\n \
+             V,0,0,1000,1,2,1,2\n \
+             M,0,0,1000,10,20,10,20\n",
+        );
+        let cv = &cs.compiled_videos[0];
+        assert!(!cv.has_scale_command);
+        let st = cv.state_at(500.0, 5000.0).unwrap();
+        assert!((st.vec_scale_y - 2.0).abs() < 1e-4);
+        assert!((st.x - 10.0).abs() < 1e-4 && (st.y - 20.0).abs() < 1e-4);
     }
 }
