@@ -157,6 +157,7 @@ pub fn parse_with_state(
     let mut cur = Cursor::new();
     let mut section = Section::Events;
     let mut current_layer = Layer::Background;
+    let mut next_order: usize = 0;
 
     // .osu/.osb 常带 UTF-8 BOM 与 "osu file format vNN" 头行
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -272,7 +273,9 @@ pub fn parse_with_state(
                     let is_animation = first_token == "6";
                     // 数字行的层/原点是位置参数(层是 0-5 的数字)
                     match parse_element_line(&f, is_animation, Layer::Background, *version, true) {
-                        Ok((sprite, anim)) => {
+                        Ok((mut sprite, anim)) => {
+                            sprite.order = next_order;
+                            next_order += 1;
                             cur.target = Some(ActiveTarget::Sprite { sprite, is_animation, anim });
                         }
                         Err(e) => sb.warnings.push(format!("跳过元素行 “{trimmed}”: {e}")),
@@ -295,7 +298,9 @@ pub fn parse_with_state(
                     cur.flush_into(&mut sb);
                     let is_animation = first_token == "animation";
                     match parse_element_line(&f, is_animation, current_layer, *version, false) {
-                        Ok((sprite, anim)) => {
+                        Ok((mut sprite, anim)) => {
+                            sprite.order = next_order;
+                            next_order += 1;
                             cur.target = Some(ActiveTarget::Sprite { sprite, is_animation, anim });
                         }
                         Err(e) => sb.warnings.push(format!("跳过元素行 “{trimmed}”: {e}")),
@@ -321,7 +326,10 @@ pub fn parse_with_state(
                 "video" => {
                     cur.flush_into(&mut sb);
                     if f.len() >= 3 && is_video_extension(&f[2]) {
+                        let order = next_order;
+                        next_order += 1;
                         cur.target = Some(ActiveTarget::Video(Video {
+                            order,
                             start_time: parse_f64(&f[1]).unwrap_or(0.0),
                             path: f[2].clone(),
                             commands: Vec::new(),
@@ -371,7 +379,10 @@ pub fn parse_with_state(
                     // 旧版背景: 0,offset,"bg.jpg"[,x,y]
                     cur.flush_into(&mut sb);
                     if f.len() >= 3 {
+                        let order = next_order;
+                        next_order += 1;
                         sb.elements.push(Element::Sprite(Sprite {
+                            order,
                             layer: Layer::Background,
                             origin: Origin::TopLeft,
                             path: f[2].clone(),
@@ -388,7 +399,10 @@ pub fn parse_with_state(
                     // 旧版视频: 1,offset,"video.mp4"
                     cur.flush_into(&mut sb);
                     if f.len() >= 3 && is_video_extension(&f[2]) {
+                        let order = next_order;
+                        next_order += 1;
                         cur.target = Some(ActiveTarget::Video(Video {
+                            order,
                             start_time: parse_f64(&f[1]).unwrap_or(0.0),
                             path: f[2].clone(),
                             commands: Vec::new(),
@@ -528,6 +542,7 @@ fn parse_element_line(
 
     Ok((
         Sprite {
+            order: 0,
             layer,
             origin,
             path,

@@ -258,6 +258,8 @@ struct InitialValues {
 
 /// 编译后的单个元素。
 pub struct CompiledElement {
+    /// 声明顺序（跨 `Sprite`/`Animation`/`Video` 全局递增）。
+    pub order: usize,
     pub layer: Layer,
     pub origin: Origin,
     pub path: String,
@@ -424,6 +426,8 @@ impl CompiledElement {
 
 /// 编译后的视频元素（对齐 lazer `StoryboardVideo` / `DrawableStoryboardVideo`）。
 pub struct CompiledVideo {
+    /// 声明顺序（跨 `Sprite`/`Animation`/`Video` 全局递增）。
+    pub order: usize,
     pub start_time: f64,
     pub path: String,
     /// 对齐 lazer `DrawableStoryboardVideo`: `!video.Commands.Scale.Any()`
@@ -734,6 +738,7 @@ impl CompiledStoryboard {
             };
 
             elements.push(CompiledElement {
+                order: sprite.order,
                 layer: sprite.layer,
                 origin: sprite.origin,
                 path: sprite.path.clone(),
@@ -765,6 +770,7 @@ impl CompiledStoryboard {
                 duration = duration.max(display_end);
             }
             let element = CompiledElement {
+                order: v.order,
                 layer: Layer::Video,
                 origin: Origin::Centre,
                 path: v.path.clone(),
@@ -781,6 +787,7 @@ impl CompiledStoryboard {
                 ch,
             };
             compiled_videos.push(CompiledVideo {
+                order: v.order,
                 start_time: v.start_time,
                 path: v.path,
                 has_scale_command,
@@ -1631,5 +1638,36 @@ mod tests {
         let st = cv.state_at(500.0, 5000.0).unwrap();
         assert!((st.vec_scale_y - 2.0).abs() < 1e-4);
         assert!((st.x - 10.0).abs() < 1e-4 && (st.y - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn multi_video_and_video_layer_sprites_preserve_interleaved_order() {
+        let osu = "\
+osu file format v14
+[Events]
+Video,0,\"v0.mp4\"
+Sprite,Video,Centre,\"s0.png\",320,240
+ F,0,0,1000,1
+";
+        let osb = "\
+[Events]
+Video,500,\"v1.mp4\"
+Sprite,Video,Centre,\"s1.png\",320,240
+ F,0,500,1500,1
+";
+        let sb = crate::storyboard::loader::load_from_texts(osu, Some(osb), true).unwrap();
+        let cs = CompiledStoryboard::compile(sb);
+        assert_eq!(cs.compiled_videos.len(), 2);
+        assert_eq!(cs.elements.len(), 2);
+        assert!(
+            cs.compiled_videos[0].order < cs.elements[0].order
+                && cs.elements[0].order < cs.compiled_videos[1].order
+                && cs.compiled_videos[1].order < cs.elements[1].order,
+            "expected v0 < s0 < v1 < s1, got v0={} s0={} v1={} s1={}",
+            cs.compiled_videos[0].order,
+            cs.elements[0].order,
+            cs.compiled_videos[1].order,
+            cs.elements[1].order,
+        );
     }
 }

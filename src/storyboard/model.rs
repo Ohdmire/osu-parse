@@ -273,6 +273,8 @@ pub struct CommandTrigger {
 
 #[derive(Debug, Clone)]
 pub struct Sprite {
+    /// 声明顺序（跨 `Sprite`/`Animation`/`Video` 全局递增，用于还原 `Video` 层交错 Z 序）。
+    pub order: usize,
     pub layer: Layer,
     pub origin: Origin,
     pub path: String,
@@ -306,11 +308,20 @@ impl Element {
             Element::Animation(a) => &a.base,
         }
     }
+
+    pub fn sprite_mut(&mut self) -> &mut Sprite {
+        match self {
+            Element::Sprite(s) => s,
+            Element::Animation(a) => &mut a.base,
+        }
+    }
 }
 
 /// 视频元素（对齐 lazer `StoryboardVideo : StoryboardSprite`，支持附带变换命令/循环/触发器）。
 #[derive(Debug, Clone)]
 pub struct Video {
+    /// 声明顺序（跨 `Sprite`/`Animation`/`Video` 全局递增，用于还原 `Video` 层交错 Z 序）。
+    pub order: usize,
     pub start_time: f64,
     pub path: String,
     pub commands: Vec<Command>,

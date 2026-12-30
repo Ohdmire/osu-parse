@@ -77,7 +77,20 @@ pub fn load_from_texts(osu_text: &str, osb_text: Option<&str>, strip_background:
         if strip_background {
             story.elements.retain(|e| !e.sprite().always_visible);
         }
-        if let Ok(shared_story) = parser::parse_with_state(text, &mut variables, &mut version) {
+        if let Ok(mut shared_story) = parser::parse_with_state(text, &mut variables, &mut version) {
+            let offset = story
+                .elements
+                .iter()
+                .map(|e| e.sprite().order)
+                .chain(story.videos.iter().map(|v| v.order))
+                .max()
+                .map_or(0, |m| m + 1);
+            for el in &mut shared_story.elements {
+                el.sprite_mut().order += offset;
+            }
+            for v in &mut shared_story.videos {
+                v.order += offset;
+            }
             story.elements.extend(shared_story.elements);
             story.videos.extend(shared_story.videos);
             story.samples.extend(shared_story.samples);
