@@ -54,6 +54,9 @@ pub enum ProcKind {
 }
 
 pub struct ProcObject {
+    /// Original index into `Beatmap::objects` / `SampleData::objects` before
+    /// any oversized sliders (`expected_distance > 131_072.0`) are dropped.
+    pub source_index: usize,
     pub start_time: f64,
     pub end_time: f64,
     pub position: Vec2,
@@ -146,8 +149,9 @@ pub fn process(
     // default depends on position. Stacking (stage 2) still sees mirrored
     // positions, matching lazer.
     let mut objects: Vec<ProcObject> = Vec::with_capacity(beatmap.objects.len());
+    let mut combo_offsets: Vec<u32> = Vec::with_capacity(beatmap.objects.len());
 
-    for obj in &beatmap.objects {
+    for (src_idx, obj) in beatmap.objects.iter().enumerate() {
         let time_preempt = difficulty_range_int(difficulty.ar as f64, 1800.0, 1200.0, 450.0) as f64;
         let scale = calculate_scale_from_circle_size(difficulty.cs);
         let radius = OBJECT_RADIUS * scale;
@@ -162,6 +166,7 @@ pub fn process(
                     *pos
                 };
                 objects.push(ProcObject {
+                    source_index: src_idx,
                     start_time: obj.start_time,
                     end_time: obj.start_time,
                     position: pos,
@@ -176,6 +181,7 @@ pub fn process(
                     combo_index: 0,
                     combo_index_with_offsets: 0,
                 });
+                combo_offsets.push(obj.combo_offset);
             }
             RawHitObject::Slider { pos, path, repeat_count } => {
                 // `LegacyDecoder.ParseStreamInto` catches per-line parse
@@ -268,6 +274,7 @@ pub fn process(
                 let end_position = pos + path.position_at(end_p);
 
                 objects.push(ProcObject {
+                    source_index: src_idx,
                     start_time: obj.start_time,
                     end_time: obj.start_time + duration,
                     position: pos,
@@ -282,6 +289,7 @@ pub fn process(
                     combo_index: 0,
                     combo_index_with_offsets: 0,
                 });
+                combo_offsets.push(obj.combo_offset);
             }
             RawHitObject::Spinner { end_time } => {
                 let duration = (*end_time - obj.start_time).max(0.0);
@@ -307,6 +315,7 @@ pub fn process(
                 }
 
                 objects.push(ProcObject {
+                    source_index: src_idx,
                     start_time: obj.start_time,
                     end_time: obj.start_time + duration,
                     position: Vec2::new(256.0, 192.0),
@@ -321,6 +330,7 @@ pub fn process(
                     combo_index: 0,
                     combo_index_with_offsets: 0,
                 });
+                combo_offsets.push(obj.combo_offset);
             }
         }
     }
@@ -328,6 +338,23 @@ pub fn process(
     // Objects arrive sorted by start time from the decoder.
     // Stage 2: stacking (PostProcess).
     apply_stacking(&mut objects, beatmap.version, beatmap.stack_leniency);
+
+    // If Stage 1 dropped any oversized slider, re-run `postProcessBreaks` so
+    // a dropped slider right after a break does not consume its `new_combo`.
+    if objects.len() < beatmap.objects.len() && !beatmap.breaks.is_empty() {
+        let mut current_break = 0usize;
+        let mut force_new_combo = false;
+        for obj in &mut objects {
+            while current_break < beatmap.breaks.len() && beatmap.breaks[current_break].1 < obj.start_time {
+                force_new_combo = true;
+                current_break += 1;
+            }
+            if force_new_combo {
+                obj.new_combo = true;
+                force_new_combo = false;
+            }
+        }
+    }
 
     // Stage 3: combo chain (`OsuBeatmapProcessor.PreProcess` ->
     // `UpdateComboInformation` per object, in order).
@@ -350,7 +377,7 @@ pub fn process(
             if starts_new {
                 in_current_combo = 0;
                 index += 1;
-                let combo_offset = beatmap.objects[i].combo_offset;
+                let combo_offset = combo_offsets[i];
                 index_with_offsets += combo_offset + 1;
             }
 
@@ -825,5 +852,45 @@ Mode: 0
             .map(|&(i, _)| (i, processed.objects[i].combo_index_with_offsets))
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn oversized_slider_drop_keeps_combo_offsets_breaks_and_source_indices_aligned() {
+        let osu = "\
+osu file format v14
+[Events]
+2,1500,2500
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,1,0:0:0:0:
+150,100,2600,2,2,L|250:100,1,200000,0|0,0:0|0:0,0:0:0:0:
+200,100,3000,1,4,0:0:0:0:
+300,100,4000,21,8,0:0:0:0:
+400,100,5000,2,2,L|500:100,1,300000,0|0,0:0|0:0,0:0:0:0:
+500,100,6000,37,2,0:0:0:0:
+";
+        let map = crate::beatmap::decode(osu).unwrap();
+        // Raw decode keeps all 6 objects for Aspire geometry compatibility.
+        assert_eq!(map.objects.len(), 6);
+        assert_eq!(map.sample_data.objects.len(), 6);
+
+        let processed = process(&map, map.difficulty, false, false);
+        assert_eq!(processed.objects.len(), 4);
+        assert_eq!(
+            processed.objects.iter().map(|o| o.source_index).collect::<Vec<_>>(),
+            vec![0, 2, 3, 5]
+        );
+        // Oversized slider at 2600 was dropped, so break [1500, 2500] still forces NC on object at 3000.
+        assert!(processed.objects[1].new_combo);
+        // Combo offsets stay aligned to surviving objects:
+        // obj0 (1000, NC): idx=1, off=1
+        // obj1 (3000, break NC): idx=2, off=2
+        // obj2 (4000, NC + offset 1): idx=3, off=4
+        // obj3 (6000, NC + offset 2): idx=4, off=7
+        assert_eq!(processed.objects[0].combo_index_with_offsets, 1);
+        assert_eq!(processed.objects[1].combo_index_with_offsets, 2);
+        assert_eq!(processed.objects[2].combo_index_with_offsets, 4);
+        assert_eq!(processed.objects[3].combo_index_with_offsets, 7);
     }
 }
