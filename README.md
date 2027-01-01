@@ -35,4 +35,6 @@ cargo test
 
 包含 **113** 个单元测试。
 
-MIT
+## 许可
+
+[MIT](LICENSE)
