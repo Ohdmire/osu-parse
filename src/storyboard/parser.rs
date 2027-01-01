@@ -343,6 +343,7 @@ pub fn parse_with_state(
                 }
                 "l" => {
                     if cur.target.is_some() {
+                        cur.flush_group();
                         let start = f.get(1).and_then(|s| parse_f64(s)).unwrap_or(0.0);
                         // L,start,count 的 count 是播放次数而非重复次数:
                         // 0 表示播放一次(lazer 传 repeatCount=count-1、
@@ -363,6 +364,7 @@ pub fn parse_with_state(
                 }
                 "t" => {
                     if cur.target.is_some() {
+                        cur.flush_group();
                         // 缺省窗口是 MinValue..MaxValue（整段时间都 ActiveAt）。
                         // 第 5 字段取负后是 GroupNumber，不是循环次数。
                         cur.group = Some(Group::Trigger(CommandTrigger {
@@ -378,7 +380,7 @@ pub fn parse_with_state(
                         }));
                     }
                 }
-                "0" => {
+                "0" | "background" => {
                     // 旧版背景: 0,offset,"bg.jpg"[,x,y]
                     cur.flush_into(&mut sb);
                     if f.len() >= 3 {
@@ -417,7 +419,7 @@ pub fn parse_with_state(
                         }
                     }
                 }
-                "2" | "break" | "3" => {
+                "2" | "break" | "3" | "colour" => {
                     // Break Periods / Colour 事件：关闭前一个精灵（对齐 lazer depth==0 复位）
                     cur.flush_into(&mut sb);
                 }
@@ -1141,5 +1143,34 @@ mod tests {
             }
             ref e => panic!("{e:?}"),
         }
+    }
+
+    #[test]
+    fn nested_loop_and_trigger_do_not_overwrite_previous_group() {
+        let sb = parse(
+            "Sprite,Background,Centre,\"x.png\",320,240\n\
+             \x20L,0,2\n\
+             \x20\x20F,0,0,100,1\n\
+             \x20\x20T,HitObjectHit,0,500\n\
+             \x20\x20\x20S,0,0,100,2\n\
+             \x20\x20L,500,3\n\
+             \x20\x20\x20M,0,0,50,1,2,3,4\n",
+        )
+        .unwrap();
+        let s = sb.elements[0].sprite();
+        assert_eq!(s.loops.len(), 2);
+        assert_eq!(s.loops[0].commands.len(), 1);
+        assert_eq!(s.loops[1].commands.len(), 1);
+        assert_eq!(s.triggers.len(), 1);
+        assert_eq!(s.triggers[0].commands.len(), 1);
+    }
+
+    #[test]
+    fn background_and_colour_keywords_parse() {
+        let sb = parse("Background,0,\"sb\\\\bg.jpg\",0,0\nColour,0,255,0,0\n").unwrap();
+        assert_eq!(sb.elements.len(), 1);
+        assert!(sb.elements[0].sprite().always_visible);
+        assert_eq!(sb.elements[0].sprite().path, "sb/bg.jpg");
+        assert!(sb.warnings.is_empty(), "{:?}", sb.warnings);
     }
 }

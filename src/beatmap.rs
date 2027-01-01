@@ -691,14 +691,23 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
                     let end = parse_f64(split[2]).max(start);
                     breaks.push((start, end));
                 }
-                // Background line `0,0,"bg.jpg",0,0`: the path may contain
-                // commas, so pull it off the raw line; first non-empty wins.
-                if background.is_none() && line.starts_with("0,0,") {
-                    let rest = line[4..].trim_start_matches('"');
-                    let end = rest.find('"').unwrap_or(rest.len());
-                    let name = crate::clean_filename(&rest[..end]);
-                    if !name.is_empty() {
-                        background = Some(name);
+                // Background line `0,0,"bg.jpg",0,0` / `Background,0,"bg.jpg",0,0`:
+                // the path may contain commas when quoted; first non-empty wins.
+                if background.is_none() {
+                    if let Some(after_type) = line.strip_prefix("0,").or_else(|| line.strip_prefix("Background,")) {
+                        if let Some((_, after_offset)) = after_type.split_once(',') {
+                            let trimmed = after_offset.trim_start();
+                            let raw = if let Some(rest) = trimmed.strip_prefix('"') {
+                                let end = rest.find('"').unwrap_or(rest.len());
+                                &rest[..end]
+                            } else {
+                                trimmed.split(',').next().unwrap_or(trimmed)
+                            };
+                            let name = crate::clean_filename(raw);
+                            if !name.is_empty() {
+                                background = Some(name);
+                            }
+                        }
                     }
                 }
                 // Video line `Video,offset,"file.mp4"` / legacy `1,offset,...`.
@@ -1218,5 +1227,18 @@ mod tests {
         .unwrap();
         assert_eq!(map.background.as_deref(), Some("sb/bg.jpg"));
         assert_eq!(map.video.as_ref().map(|v| v.path.as_str()), Some("sb/v.mp4"));
+    }
+
+    #[test]
+    fn background_keyword_event_parses() {
+        let map = decode(
+            "osu file format v14\n\
+             [Events]\n\
+             Background,0,\"sb\\\\bg.jpg\",0,0\n\
+             [HitObjects]\n\
+             256,192,1000,1,0,0:0:0:0:\n",
+        )
+        .unwrap();
+        assert_eq!(map.background.as_deref(), Some("sb/bg.jpg"));
     }
 }

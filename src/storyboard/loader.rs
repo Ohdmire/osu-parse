@@ -106,7 +106,7 @@ pub fn load_from_texts(osu_text: &str, osb_text: Option<&str>, strip_background:
     if strip_background {
         story.elements.retain(|e| !e.sprite().always_visible);
     }
-    if story.elements.is_empty() && story.videos.is_empty() {
+    if story.elements.is_empty() && story.videos.is_empty() && story.samples.is_empty() {
         return None;
     }
     Some(story)
@@ -238,5 +238,19 @@ mod tests {
         };
         let expected = (0.015f64 * 100.0).round_ties_even() * 1.186 * (1000.0 / 60.0f32 as f64);
         assert!((a.frame_delay - expected).abs() < 1e-6, "got {}, expected {expected}", a.frame_delay);
+    }
+
+    #[test]
+    fn sample_only_storyboard_loads() {
+        let story = load_from_texts(
+            "[Events]\n0,0,\"bg.jpg\",0,0\nSample,1000,0,\"voice.wav\",100\n",
+            None,
+            true,
+        )
+        .expect("sample-only storyboard should load");
+        assert!(story.elements.is_empty());
+        assert!(story.videos.is_empty());
+        assert_eq!(story.samples.len(), 1);
+        assert_eq!(story.samples[0].path, "voice.wav");
     }
 }
