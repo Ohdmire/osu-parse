@@ -233,9 +233,9 @@ pub fn process(
                 };
                 let adjusted_beat_length = beat_length * bpm_multiplier;
 
-                // BASE_SCORING_DISTANCE and SliderMultiplier are floats in C#:
-                // the product rounds to f32 before the double division.
-                let velocity = (BASE_SCORING_DISTANCE as f32 * difficulty.slider_multiplier) as f64 / adjusted_beat_length;
+                // `Slider.BASE_SCORING_DISTANCE` and `BeatmapDifficulty.SliderMultiplier`
+                // are both `double` in osu!lazer (`Slider.cs:162`) and osu!stable.
+                let velocity = BASE_SCORING_DISTANCE * difficulty.slider_multiplier / adjusted_beat_length;
                 // Intentionally not BASE_SCORING_DISTANCE * SliderMultiplier (stable float compat).
                 let scoring_distance = velocity * beat_length;
 
@@ -248,7 +248,7 @@ pub fn process(
                     1.0
                 };
                 let tick_distance = if generate_ticks {
-                    scoring_distance / difficulty.slider_tick_rate as f64 * tick_distance_multiplier
+                    scoring_distance / difficulty.slider_tick_rate * tick_distance_multiplier
                 } else {
                     f64::INFINITY
                 };
@@ -892,5 +892,35 @@ osu file format v14
         assert_eq!(processed.objects[1].combo_index_with_offsets, 2);
         assert_eq!(processed.objects[2].combo_index_with_offsets, 4);
         assert_eq!(processed.objects[3].combo_index_with_offsets, 7);
+    }
+
+    #[test]
+    fn slider_velocity_uses_f64_slider_multiplier() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:2.1
+SliderTickRate:1
+[TimingPoints]
+0,285.714285714286,4,1,0,100,1,0
+1000,-166.666666666667,4,1,0,100,0,0
+[HitObjects]
+100,100,2000,2,0,L|320:100,1,220.499993270874,0|0,0:0|0:0,0:0:0:0:
+";
+        let map = crate::beatmap::decode(osu).unwrap();
+        let processed = process(&map, map.difficulty, false, false);
+        let velocity = match &processed.objects[0].kind {
+            ProcKind::Slider { velocity, .. } => *velocity,
+            _ => panic!("expected slider"),
+        };
+        let expected = (100.0 * 2.1) / (285.714285714286 * (166.66667f32 as f64 / 100.0));
+        assert!((velocity - expected).abs() < 1e-15, "velocity={velocity} expected={expected}");
+        assert!(220.499993270874 / velocity <= 500.0);
     }
 }

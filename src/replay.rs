@@ -218,7 +218,7 @@ pub fn decode(data: &[u8], beatmap_version: i32) -> Result<Replay, String> {
     } else {
         let frames_blob = lzma_decode(&compressed)?;
         let frames_str = String::from_utf8_lossy(&frames_blob);
-        parse_frames(&frames_str, beatmap_version)?
+        parse_frames(&frames_str, beatmap_version, version < 30_000_000)?
     };
 
     Ok(Replay { header, frames, random_seed })
@@ -233,7 +233,11 @@ fn lzma_decode(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-fn parse_frames(blob: &str, beatmap_version: i32) -> Result<(Vec<ReplayFrame>, Option<u32>), String> {
+fn parse_frames(
+    blob: &str,
+    beatmap_version: i32,
+    keep_negative_dt: bool,
+) -> Result<(Vec<ReplayFrame>, Option<u32>), String> {
     let beatmap_offset = if beatmap_version < 5 { 24.0f64 } else { 0.0 };
 
     let mut frames: Vec<ReplayFrame> = Vec::new();
@@ -302,7 +306,15 @@ fn parse_frames(blob: &str, beatmap_version: i32) -> Result<(Vec<ReplayFrame>, O
         frames.remove(0);
     }
 
-    // Drop backwards-time frames.
+    if keep_negative_dt {
+        // osu!stable replays can emit mid-replay `dt = -1` frames when the
+        // audio clock steps back by 1ms; keep them in stream order (matching
+        // osu!stable / `danser-go` `rcontroller.go`) instead of dropping real
+        // key transitions.
+        return Ok((frames, random_seed));
+    }
+
+    // Drop backwards-time frames for lazer replays (`LegacyScoreDecoder`).
     let mut cleaned: Vec<ReplayFrame> = Vec::with_capacity(frames.len());
     let mut last = f64::NEG_INFINITY;
     for f in frames {
@@ -326,7 +338,7 @@ mod tests {
         // frame 0 at t=0 (256,-500), frame 1 at t=143609 (256,-500),
         // frame 2 at t=143530 (312,103.3), frame 3 at t=143535 (310.3,105.7).
         let blob = "0|256|-500|0,143609|256|-500|0,-79|312|103.3|5,5|310.3|105.7|5,-12345|0|0|1821787,";
-        let (frames, seed) = parse_frames(blob, 14).unwrap();
+        let (frames, seed) = parse_frames(blob, 14, true).unwrap();
         assert_eq!(seed, Some(1821787));
         assert_eq!(frames.len(), 2, "both (256,-500) frames must be stripped and real frames kept");
         assert_eq!(frames[0].time, 143530.0);
@@ -340,7 +352,7 @@ mod tests {
         // Real stable normal-start replay pattern:
         // frame 0 at t=0, frame 1 at t=-1, frame 2 at t=-1528, frame 3 at t=-1511.
         let blob = "0|256|-500|0,-1|256|-500|0,-1527|48.5|-7.1|0,17|66.5|-7.5|0,-12345|0|0|42,";
-        let (frames, seed) = parse_frames(blob, 14).unwrap();
+        let (frames, seed) = parse_frames(blob, 14, true).unwrap();
         assert_eq!(seed, Some(42));
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].time, -1528.0);
@@ -351,11 +363,30 @@ mod tests {
     #[test]
     fn swaps_frame1_and_frame0_when_frame1_earlier() {
         let blob = "100|10|20|0,-50|30|40|1,20|50|60|0,";
-        let (frames, _) = parse_frames(blob, 14).unwrap();
+        let (frames, _) = parse_frames(blob, 14, false).unwrap();
         // raw times: [100, 50, 70] -> swap [0, 100, 70] -> frame2 (70) < frame1 (100) dropped -> [0, 100]
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].time, 0.0);
         assert_eq!(frames[1].time, 100.0);
+    }
+
+    #[test]
+    fn keeps_mid_replay_negative_delta_frames_for_stable() {
+        // Reproduces rank0023 score 7609306894 around obj[1446]: dt=-1 press at 199512.
+        let blob = "0|256|-500|0,-1|256|-500|0,199514|160|170|0,-1|169|174.67|5,19|201.33|183.33|5,-12345|0|0|9,";
+        let (stable_frames, _) = parse_frames(blob, 14, true).unwrap();
+        assert_eq!(stable_frames.len(), 3);
+        assert_eq!(stable_frames[0].time, 199513.0);
+        assert!(!stable_frames[0].left);
+        assert_eq!(stable_frames[1].time, 199512.0);
+        assert_eq!(stable_frames[1].position, (169.0, 174.67));
+        assert!(stable_frames[1].left);
+        assert_eq!(stable_frames[2].time, 199531.0);
+
+        let (lazer_frames, _) = parse_frames(blob, 14, false).unwrap();
+        assert_eq!(lazer_frames.len(), 2);
+        assert_eq!(lazer_frames[0].time, 199513.0);
+        assert_eq!(lazer_frames[1].time, 199531.0);
     }
 }
 

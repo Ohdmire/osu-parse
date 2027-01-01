@@ -14,8 +14,8 @@ pub struct Difficulty {
     pub cs: f32,
     pub od: f32,
     pub ar: f32,
-    pub slider_multiplier: f32,
-    pub slider_tick_rate: f32,
+    pub slider_multiplier: f64,
+    pub slider_tick_rate: f64,
 }
 
 impl Default for Difficulty {
@@ -599,8 +599,8 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
                         difficulty.ar = parse_f32(&value);
                         has_approach_rate = true;
                     }
-                    "SliderMultiplier" => difficulty.slider_multiplier = parse_f32(&value),
-                    "SliderTickRate" => difficulty.slider_tick_rate = parse_f32(&value),
+                    "SliderMultiplier" => difficulty.slider_multiplier = parse_f64(&value),
+                    "SliderTickRate" => difficulty.slider_tick_rate = parse_f64(&value),
                     _ => {}
                 }
             }
