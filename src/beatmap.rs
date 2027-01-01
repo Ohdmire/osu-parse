@@ -696,7 +696,7 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
                 if background.is_none() && line.starts_with("0,0,") {
                     let rest = line[4..].trim_start_matches('"');
                     let end = rest.find('"').unwrap_or(rest.len());
-                    let name = rest[..end].to_string();
+                    let name = crate::clean_filename(&rest[..end]);
                     if !name.is_empty() {
                         background = Some(name);
                     }
@@ -707,7 +707,7 @@ pub fn decode(content: &str) -> Result<Beatmap, String> {
                     let mut it = rest.splitn(2, ',');
                     let start_time = it.next().map(parse_f64).unwrap_or(0.0);
                     if let Some(path) = it.next() {
-                        let path = path.trim().trim_matches('"').to_string();
+                        let path = crate::clean_filename(path);
                         if !path.is_empty() {
                             video = Some(VideoEvent { start_time, path });
                         }
@@ -1203,5 +1203,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(map.kiai_ranges(Some(9000.0)), vec![(2000.0, 6000.0)]);
+    }
+
+    #[test]
+    fn background_and_video_collapse_double_backslashes() {
+        let map = decode(
+            "osu file format v14\n\
+             [Events]\n\
+             0,0,\"sb\\\\bg.jpg\",0,0\n\
+             Video,0,\"sb\\\\v.mp4\"\n\
+             [HitObjects]\n\
+             256,192,1000,1,0,0:0:0:0:\n",
+        )
+        .unwrap();
+        assert_eq!(map.background.as_deref(), Some("sb/bg.jpg"));
+        assert_eq!(map.video.as_ref().map(|v| v.path.as_str()), Some("sb/v.mp4"));
     }
 }

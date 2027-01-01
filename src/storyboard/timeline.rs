@@ -655,7 +655,7 @@ impl CompiledStoryboard {
     pub fn compile(sb: Storyboard) -> CompiledStoryboard {
         use std::collections::HashSet;
 
-        let norm_path = |p: &str| p.trim().trim_matches('"').replace('\\', "/").to_lowercase();
+        let norm_path = |p: &str| crate::clean_filename(p).to_lowercase();
         let bg_layer_paths: HashSet<String> = sb
             .elements
             .iter()
@@ -1669,5 +1669,66 @@ Sprite,Video,Centre,\"s1.png\",320,240
             cs.compiled_videos[1].order,
             cs.elements[1].order,
         );
+    }
+
+    #[test]
+    fn colour_overrange_interpolates_in_linear_space() {
+        let cs = compile_one(
+            "Sprite,Centre,\"x.png\",0,0\n F,0,0,1000,1\n C,0,0,1000,500,500,500,0,0,0\n",
+        );
+        let c = cs.elements[0].state_at(500.0).unwrap().colour;
+        assert!(
+            (c[0] - 1.45513).abs() < 1e-3 && (c[1] - 1.45513).abs() < 1e-3 && (c[2] - 1.45513).abs() < 1e-3,
+            "expected unclamped linear lerp -> sRGB ~1.45513, got {c:?}"
+        );
+    }
+
+    #[test]
+    fn replaces_background_matches_double_backslash_paths() {
+        let cs = compile_one(
+            "0,0,\"sb\\\\bg.jpg\",0,0\n\
+             Sprite,Background,Centre,\"sb/bg.jpg\",320,240\n F,0,0,1000,1\n",
+        );
+        assert_eq!(cs.elements.len(), 1);
+        assert!(!cs.elements[0].always_visible);
+
+        // Manually construct raw double-backslash paths to exercise CompiledStoryboard::compile's norm_path directly.
+        let sb = Storyboard {
+            elements: vec![
+                Element::Sprite(Sprite {
+                    order: 0,
+                    layer: Layer::Background,
+                    origin: Origin::TopLeft,
+                    path: "sb\\\\bg.jpg".to_string(),
+                    x: 0.0,
+                    y: 0.0,
+                    always_visible: true,
+                    commands: Vec::new(),
+                    loops: Vec::new(),
+                    triggers: Vec::new(),
+                }),
+                Element::Sprite(Sprite {
+                    order: 1,
+                    layer: Layer::Background,
+                    origin: Origin::Centre,
+                    path: "sb/bg.jpg".to_string(),
+                    x: 320.0,
+                    y: 240.0,
+                    always_visible: false,
+                    commands: vec![Command {
+                        easing: crate::storyboard::easing::Easing(0),
+                        start_time: 0.0,
+                        end_time: 1000.0,
+                        effect: Effect::Fade { from: 1.0, to: 1.0 },
+                    }],
+                    loops: Vec::new(),
+                    triggers: Vec::new(),
+                }),
+            ],
+            ..Storyboard::default()
+        };
+        let compiled = CompiledStoryboard::compile(sb);
+        assert_eq!(compiled.elements.len(), 1);
+        assert!(!compiled.elements[0].always_visible);
     }
 }

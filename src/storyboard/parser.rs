@@ -290,7 +290,7 @@ pub fn parse_with_state(
                     sb.samples.push(Sample {
                         time: parse_f64(&f[1]).unwrap_or(0.0),
                         layer,
-                        path: f[3].clone(),
+                        path: crate::clean_filename(&f[3]),
                         volume: f.get(4).and_then(|v| parse_f32(v)).unwrap_or(100.0),
                     });
                 }
@@ -316,7 +316,7 @@ pub fn parse_with_state(
                         sb.samples.push(Sample {
                             time: parse_f64(&f[1]).unwrap_or(0.0),
                             layer,
-                            path: f[3].clone(),
+                            path: crate::clean_filename(&f[3]),
                             volume: f.get(4).and_then(|v| parse_f32(v)).unwrap_or(100.0),
                         });
                     } else {
@@ -325,17 +325,20 @@ pub fn parse_with_state(
                 }
                 "video" => {
                     cur.flush_into(&mut sb);
-                    if f.len() >= 3 && is_video_extension(&f[2]) {
-                        let order = next_order;
-                        next_order += 1;
-                        cur.target = Some(ActiveTarget::Video(Video {
-                            order,
-                            start_time: parse_f64(&f[1]).unwrap_or(0.0),
-                            path: f[2].clone(),
-                            commands: Vec::new(),
-                            loops: Vec::new(),
-                            triggers: Vec::new(),
-                        }));
+                    if f.len() >= 3 {
+                        let path = crate::clean_filename(&f[2]);
+                        if is_video_extension(&path) {
+                            let order = next_order;
+                            next_order += 1;
+                            cur.target = Some(ActiveTarget::Video(Video {
+                                order,
+                                start_time: parse_f64(&f[1]).unwrap_or(0.0),
+                                path,
+                                commands: Vec::new(),
+                                loops: Vec::new(),
+                                triggers: Vec::new(),
+                            }));
+                        }
                     }
                 }
                 "l" => {
@@ -385,7 +388,7 @@ pub fn parse_with_state(
                             order,
                             layer: Layer::Background,
                             origin: Origin::TopLeft,
-                            path: f[2].clone(),
+                            path: crate::clean_filename(&f[2]),
                             x: f.get(3).and_then(|s| parse_f32(s)).unwrap_or(0.0),
                             y: f.get(4).and_then(|s| parse_f32(s)).unwrap_or(0.0),
                             always_visible: true,
@@ -398,17 +401,20 @@ pub fn parse_with_state(
                 "1" => {
                     // 旧版视频: 1,offset,"video.mp4"
                     cur.flush_into(&mut sb);
-                    if f.len() >= 3 && is_video_extension(&f[2]) {
-                        let order = next_order;
-                        next_order += 1;
-                        cur.target = Some(ActiveTarget::Video(Video {
-                            order,
-                            start_time: parse_f64(&f[1]).unwrap_or(0.0),
-                            path: f[2].clone(),
-                            commands: Vec::new(),
-                            loops: Vec::new(),
-                            triggers: Vec::new(),
-                        }));
+                    if f.len() >= 3 {
+                        let path = crate::clean_filename(&f[2]);
+                        if is_video_extension(&path) {
+                            let order = next_order;
+                            next_order += 1;
+                            cur.target = Some(ActiveTarget::Video(Video {
+                                order,
+                                start_time: parse_f64(&f[1]).unwrap_or(0.0),
+                                path,
+                                commands: Vec::new(),
+                                loops: Vec::new(),
+                                triggers: Vec::new(),
+                            }));
+                        }
                     }
                 }
                 "2" | "break" | "3" => {
@@ -512,7 +518,7 @@ fn parse_element_line(
     } else {
         return Err(format!("无效原点 “{}”", f[i]));
     };
-    let path = f[i + 1].clone();
+    let path = crate::clean_filename(&f[i + 1]);
     let parse_coord = |raw: &str, axis: &str| -> Result<f32, String> {
         let v = parse_f32(raw).ok_or_else(|| format!("无效坐标 {axis}=“{raw}”"))?;
         if !(-MAX_COORDINATE_VALUE..=MAX_COORDINATE_VALUE).contains(&v) {
@@ -627,7 +633,8 @@ fn parse_command(line: &str, warnings: &mut Vec<String>) -> Option<Command> {
             Effect::Rotate { from, to }
         }
         "C" => {
-            let norm = |v: f32| (v / 255.0).clamp(0.0, 1.0);
+            // 对齐 lazer `LegacyStoryboardDecoder`：`new Color4(r / 255f, ...)` 保留超范围浮点参与线性插值。
+            let norm = |v: f32| v / 255.0;
             let (r, g, b) = (num(4), num(5), num(6));
             let (r2, g2, b2) = (num(7), num(8), num(9));
             let to = [norm(pair(r, r2)?.1), norm(pair(g, g2)?.1), norm(pair(b, b2)?.1)];
@@ -1098,5 +1105,41 @@ mod tests {
         let sb = parse("Animation,Background,Centre,\"a.png\",0,0,0,100,LoopForever\n F,0,0,100,1\n").unwrap();
         let Element::Animation(a) = &sb.elements[0] else { panic!("expected animation") };
         assert_eq!(a.frame_count, 0);
+    }
+
+    #[test]
+    fn clean_filename_collapses_double_backslashes() {
+        let sb = parse(
+            "0,0,\"sb\\\\bg.jpg\",0,0\n\
+             Sprite,Background,Centre,\"sb\\\\\\\\flash.png\",320,240\n F,0,0,100,1\n\
+             Animation,Background,Centre,\"sb\\\\a.png\",320,240,2,50,LoopOnce\n F,0,0,100,1\n\
+             Video,0,\"sb\\\\v.mp4\"\n\
+             Sample,0,Foreground,\"sb\\\\\\\\hit.wav\",100\n\
+             5,100,3,\"sb\\\\hit2.wav\",80\n",
+        )
+        .unwrap();
+        assert_eq!(sb.elements[0].sprite().path, "sb/bg.jpg");
+        assert_eq!(sb.elements[1].sprite().path, "sb/flash.png");
+        assert_eq!(sb.elements[2].sprite().path, "sb/a.png");
+        assert_eq!(sb.videos[0].path, "sb/v.mp4");
+        assert_eq!(sb.samples[0].path, "sb/hit.wav");
+        assert_eq!(sb.samples[1].path, "sb/hit2.wav");
+    }
+
+    #[test]
+    fn colour_preserves_out_of_range_values() {
+        let sb = parse("Sprite,Centre,\"x.png\",0,0\n C,0,0,1000,500,500,500,-50,0,0\n").unwrap();
+        match sb.elements[0].sprite().commands[0].effect {
+            Effect::Colour { from, to } => {
+                let expected = 500.0 / 255.0;
+                assert!((from[0] - expected).abs() < 1e-6);
+                assert!((from[1] - expected).abs() < 1e-6);
+                assert!((from[2] - expected).abs() < 1e-6);
+                assert!((to[0] - (-50.0 / 255.0)).abs() < 1e-6);
+                assert_eq!(to[1], 0.0);
+                assert_eq!(to[2], 0.0);
+            }
+            ref e => panic!("{e:?}"),
+        }
     }
 }

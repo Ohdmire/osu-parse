@@ -24,3 +24,15 @@ pub mod replay;
 pub mod samples;
 pub mod storyboard;
 pub mod vec2;
+
+/// Normalise a legacy `.osu`/`.osb` asset filename, matching lazer's
+/// `LegacyDecoder.CleanFilename` (`Replace(@"\\", @"\").Trim('"').ToStandardisedPath()`)
+/// and collapsing any remaining repeated `/` separators so lookups against
+/// single-slash indices/resolvers always match.
+pub fn clean_filename(path: &str) -> String {
+    let mut s = path.trim().trim_matches('"').replace('\\', "/");
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    s
+}
