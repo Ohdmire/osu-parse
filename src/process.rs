@@ -41,6 +41,7 @@ pub enum ProcKind {
         path: SliderPath,
         nested: Vec<NestedObj>,
         velocity: f64,
+        tick_distance: f64,
         span_count: usize,
         span_duration: f64,
         duration: f64,
@@ -283,7 +284,7 @@ pub fn process(
                     scale,
                     radius,
                     time_preempt,
-                    kind: ProcKind::Slider { path, nested, velocity, span_count, span_duration, duration },
+                    kind: ProcKind::Slider { path, nested, velocity, tick_distance, span_count, span_duration, duration },
                     new_combo: obj.new_combo,
                     index_in_current_combo: 0,
                     combo_index: 0,
@@ -922,5 +923,45 @@ SliderTickRate:1
         let expected = (100.0 * 2.1) / (285.714285714286 * (166.66667f32 as f64 / 100.0));
         assert!((velocity - expected).abs() < 1e-15, "velocity={velocity} expected={expected}");
         assert!(220.499993270874 / velocity <= 500.0);
+    }
+
+    #[test]
+    fn slider_exposes_tick_distance_for_modern_legacy_and_nan() {
+        let make_map = |ver: i32, tp_extra: &str| {
+            format!(
+                "osu file format v{ver}\n\
+                 [General]\nMode: 0\n\
+                 [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:2\n\
+                 [TimingPoints]\n0,500,4,1,0,100,1,0\n{tp_extra}\
+                 [HitObjects]\n100,100,2000,2,0,L|400:100,1,300,0|0,0:0|0:0,0:0:0:0:\n"
+            )
+        };
+
+        // v14 with SV=2.0 (-50): scoring_distance = velocity * beat_length = (100*1.4/250)*500 = 280, tick_distance = 140.
+        let m14 = crate::beatmap::decode(&make_map(14, "1000,-50,4,1,0,100,0,0\n")).unwrap();
+        let p14 = process(&m14, m14.difficulty, false, false);
+        let td14 = match &p14.objects[0].kind {
+            ProcKind::Slider { tick_distance, .. } => *tick_distance,
+            _ => panic!("expected slider"),
+        };
+        assert!((td14 - 140.0).abs() < 1e-9, "td14={td14}");
+
+        // v7 (< 8) with SV=2.0: tick_distance multiplied by 1/SV -> 70.
+        let m7 = crate::beatmap::decode(&make_map(7, "1000,-50,4,1,0,100,0,0\n")).unwrap();
+        let p7 = process(&m7, m7.difficulty, false, false);
+        let td7 = match &p7.objects[0].kind {
+            ProcKind::Slider { tick_distance, .. } => *tick_distance,
+            _ => panic!("expected slider"),
+        };
+        assert!((td7 - 70.0).abs() < 1e-9, "td7={td7}");
+
+        // Inherited NaN beat length -> generate_ticks = false -> f64::INFINITY.
+        let mnan = crate::beatmap::decode(&make_map(14, "1500,NaN,4,1,0,100,0,0\n")).unwrap();
+        let pnan = process(&mnan, mnan.difficulty, false, false);
+        let td_nan = match &pnan.objects[0].kind {
+            ProcKind::Slider { tick_distance, .. } => *tick_distance,
+            _ => panic!("expected slider"),
+        };
+        assert!(td_nan.is_infinite(), "td_nan={td_nan}");
     }
 }
